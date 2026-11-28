@@ -1,0 +1,91 @@
+{
+  "block": 32,
+  "cancelled": true,
+  "checks": [
+    {
+      "case": "A from an empty session",
+      "identical": true
+    },
+    {
+      "case": "B after A (divergence after 60 tokens)",
+      "identical": true
+    },
+    {
+      "case": "B extended after a cancelled extension",
+      "identical": true
+    }
+  ],
+  "common": 60,
+  "divergence_seconds": 7.22038137097843,
+  "extension_tokens": 64,
+  "host": {
+    "cpus": 20,
+    "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+    "load_average_before": [
+      1.0615234375,
+      1.00341796875,
+      0.6318359375
+    ],
+    "machine": "x86_64",
+    "python": "3.14.4",
+    "temperature_and_power": "NOT MEASURED",
+    "threads": "1 (single-threaded kernels)"
+  },
+  "load": {
+    "kernel": "c-fp64-ordered",
+    "operators": {
+      "detail": "every operator bit-identical to its Python reference",
+      "native": true,
+      "operators": {
+        "add": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "attention": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "linear": {
+          "detail": "bit-identical to the Python reference on 4 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_denominators": {
+          "detail": "bit-identical to the Python reference on 6 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_scale": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rope": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "silu_mul": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        }
+      },
+      "path": "build/libinwime_ops.so",
+      "status": "ok"
+    },
+    "seconds": 1.769134690053761
+  },
+  "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
+  "part": "reuse",
+  "prompt_sha256": "7223e714677d57c0bbd7761b818da147005d86f98ff466cea409db3e6962a07c",
+  "tokens_a": 96,
+  "tokens_b": 96,
+  "verdict": "PASS",
+  "visible_after_cancel": {
+    "length": 96,
+    "tokens_are_b": true
+  }
+}

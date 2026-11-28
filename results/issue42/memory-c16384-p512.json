@@ -1,0 +1,86 @@
+{
+  "block": 32,
+  "capacity": 16384,
+  "host": {
+    "cpus": 20,
+    "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+    "load_average_before": [
+      0.99072265625,
+      0.9794921875,
+      0.5751953125
+    ],
+    "machine": "x86_64",
+    "python": "3.14.4",
+    "temperature_and_power": "NOT MEASURED",
+    "threads": "1 (single-threaded kernels)"
+  },
+  "load": {
+    "kernel": "c-fp64-ordered",
+    "operators": {
+      "detail": "every operator bit-identical to its Python reference",
+      "native": true,
+      "operators": {
+        "add": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "attention": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "linear": {
+          "detail": "bit-identical to the Python reference on 4 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_denominators": {
+          "detail": "bit-identical to the Python reference on 6 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_scale": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rope": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "silu_mul": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        }
+      },
+      "path": "build/libinwime_ops.so",
+      "status": "ok"
+    },
+    "seconds": 1.7255095650907606
+  },
+  "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
+  "part": "memory",
+  "plan_required_bytes": {
+    "accumulators": 256,
+    "activations": 3637248,
+    "kv": 805306368,
+    "metadata": 1273995,
+    "output": 1215488,
+    "requests": 0,
+    "staging": 524288,
+    "weights": 2097152,
+    "workspace": 0
+  },
+  "prefill_growth_bytes": 4096,
+  "prefill_seconds": 100.858207678888,
+  "prompt_tokens": 512,
+  "rss_kib": {
+    "after_session_built": 1004796,
+    "before_session": 212656,
+    "prefill_peak": 1004800
+  },
+  "session_growth_bytes": 811151360
+}

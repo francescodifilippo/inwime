@@ -1,0 +1,107 @@
+{
+  "capacity_plan": {
+    "available_bytes": 7331667968,
+    "bound": "upper_limit",
+    "budget_bytes": 7063232512,
+    "capacity_tokens": 16384,
+    "cgroup_headroom_bytes": null,
+    "cgroup_limit_bytes": null,
+    "context_tokens": 32768,
+    "required_bytes": {
+      "accumulators": 256,
+      "activations": 3637248,
+      "cache": 0,
+      "kv": 805306368,
+      "metadata": 1273995,
+      "output": 1215488,
+      "requests": 0,
+      "staging": 524288,
+      "weights": 2097152,
+      "workspace": 0
+    },
+    "reserve_bytes": 268435456,
+    "total_bytes": 814054795,
+    "upper_limit_tokens": 16384
+  },
+  "cgroup": {
+    "effective_memory_max": null,
+    "files": {
+      "cpu.max": null,
+      "memory.current": 2065838080,
+      "memory.high": null,
+      "memory.max": null,
+      "memory.swap.max": null
+    },
+    "headroom_bytes": null,
+    "memory_limit": "unlimited",
+    "path": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-tmux.slice/tmux-spawn-68f8c310-d700-42a2-85cb-fdd07a304439.scope",
+    "version": 2
+  },
+  "host": {
+    "cpus": 20,
+    "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+    "load_average_before": [
+      0.88232421875,
+      0.95751953125,
+      0.5478515625
+    ],
+    "machine": "x86_64",
+    "python": "3.14.4",
+    "temperature_and_power": "NOT MEASURED",
+    "threads": "1 (single-threaded kernels)"
+  },
+  "load": {
+    "kernel": "c-fp64-ordered",
+    "operators": {
+      "detail": "every operator bit-identical to its Python reference",
+      "native": true,
+      "operators": {
+        "add": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "attention": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "linear": {
+          "detail": "bit-identical to the Python reference on 4 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_denominators": {
+          "detail": "bit-identical to the Python reference on 6 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rms_scale": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "rope": {
+          "detail": "bit-identical to the Python reference on 5 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        },
+        "silu_mul": {
+          "detail": "bit-identical to the Python reference on 1 cases",
+          "implementation": "c-fp64-ordered-ops",
+          "passed": true
+        }
+      },
+      "path": "build/libinwime_ops.so",
+      "status": "ok"
+    },
+    "seconds": 2.3945901470724493
+  },
+  "memory_probe_before_load": {
+    "MemAvailable": 7464951808,
+    "MemTotal": 11483848704,
+    "application_available_bytes": 7464951808
+  },
+  "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
+  "part": "plan"
+}
