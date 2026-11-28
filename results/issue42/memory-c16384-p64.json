@@ -5,9 +5,9 @@
     "cpus": 20,
     "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
     "load_average_before": [
-      0.9873046875,
-      0.97802734375,
-      0.56787109375
+      1.36474609375,
+      0.8505859375,
+      0.7724609375
     ],
     "machine": "x86_64",
     "python": "3.14.4",
@@ -59,7 +59,7 @@
       "path": "build/libinwime_ops.so",
       "status": "ok"
     },
-    "seconds": 1.7586780400015414
+    "seconds": 2.1156833439599723
   },
   "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
   "part": "memory",
@@ -75,7 +75,11 @@
     "workspace": 0
   },
   "prefill_growth_bytes": 0,
-  "prefill_seconds": 11.97543689608574,
+  "prefill_reads": {
+    "device_bytes": 0,
+    "weight_bytes": 1703974656
+  },
+  "prefill_seconds": 12.737855920102447,
   "prompt_tokens": 64,
   "rss_kib": {
     "after_session_built": 1004852,

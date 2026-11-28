@@ -1,8 +1,8 @@
 {
   "capacity_plan": {
-    "available_bytes": 7331667968,
+    "available_bytes": 7160758272,
     "bound": "upper_limit",
-    "budget_bytes": 7063232512,
+    "budget_bytes": 6892322816,
     "capacity_tokens": 16384,
     "cgroup_headroom_bytes": null,
     "cgroup_limit_bytes": null,
@@ -27,7 +27,7 @@
     "effective_memory_max": null,
     "files": {
       "cpu.max": null,
-      "memory.current": 2065838080,
+      "memory.current": 3237380096,
       "memory.high": null,
       "memory.max": null,
       "memory.swap.max": null
@@ -41,9 +41,9 @@
     "cpus": 20,
     "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
     "load_average_before": [
-      0.88232421875,
-      0.95751953125,
-      0.5478515625
+      0.52587890625,
+      0.6728515625,
+      0.7138671875
     ],
     "machine": "x86_64",
     "python": "3.14.4",
@@ -95,12 +95,12 @@
       "path": "build/libinwime_ops.so",
       "status": "ok"
     },
-    "seconds": 2.3945901470724493
+    "seconds": 9.540916750906035
   },
   "memory_probe_before_load": {
-    "MemAvailable": 7464951808,
+    "MemAvailable": 7254462464,
     "MemTotal": 11483848704,
-    "application_available_bytes": 7464951808
+    "application_available_bytes": 7254462464
   },
   "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
   "part": "plan"

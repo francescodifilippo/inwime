@@ -1,8 +1,10 @@
 # Gate di #42 — Percorso additivo B: KV append-only e piano di capacità
 
-Stato: **PASS**. I sei scenari di rollback sono bit-identici al prefill da zero (fixture in CI e
-Checkpoint reale in locale). Il piano di capacità è calcolato sull'host reale e rispettato sotto un
-cgroup. La crescita di KV e attivazioni è misurata separatamente.
+Stato: **PASS**. I sei scenari di rollback sono bit-identici al prefill da zero sulla fixture, in
+CI. Sul Checkpoint reale, in locale, lo sono divergenza, cancellazione durante un'estensione e riuso
+successivo; troncamento esplicito, errore I/O ed errore computazionale non sono stati ripetuti sul
+Checkpoint reale. Il piano di capacità è calcolato sull'host reale e rispettato sotto un cgroup. La
+crescita di KV e attivazioni è misurata separatamente.
 Checkpoint reale: `Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775`
 (installato in #38, nessun nuovo download). Base: `main` a `de6fb34`. Data: 28 novembre 2026.
 
@@ -67,17 +69,19 @@ in una chiamata: si confrontano i byte dei logits dell'ultima posizione e dell'i
 | B (96 token, diverge da A dopo 60) dopo A | identici; troncamento a 60, calcolate 36 posizioni in 7,2 s |
 | B esteso di 64 token, cancellato nel secondo blocco, poi ripreso | stato visibile dopo la cancellazione: 96 token di B; ripresa identica |
 
+Pesi letti dalla sessione in tutto il run: 6.573.459.456 B; letture da dispositivo: 0 B (cache calda).
+
 ## Attestazione 3 — Piano di capacità sull'host reale
 
 | Run | Capacità | Limite | Budget | Piano di sessione | KV |
 |---|---|---|---|---|---|
-| `plan.json`, senza limite cgroup | 16.384 | `upper_limit` | 7.063.232.512 B | 814.054.795 B | 805.306.368 B |
-| `plan-cgroup-1g.json`, `MemoryMax=1G`, swap 0 | 12.280 | `memory` | 612.311.040 B | 612.302.155 B | 603.586.560 B |
+| `plan.json`, senza limite cgroup | 16.384 | `upper_limit` | 6.892.322.816 B | 814.054.795 B | 805.306.368 B |
+| `plan-cgroup-1g.json`, `MemoryMax=1G`, swap 0 | 12.277 | `memory` | 612.159.488 B | 612.154.675 B | 603.439.104 B |
 
-Sotto il cgroup lo spazio libero misurato a fine caricamento era 880.746.496 B. Il limite include la
+Sotto il cgroup lo spazio libero misurato a fine caricamento era 880.594.944 B. Il limite include la
 cache delle pagine che il cgroup ha in carico dopo la verifica SHA256 dei pesi. La sessione alla
-capacità pianificata (`memory-cgroup-1g-c12280-p64.json`) è stata costruita ed eseguita sotto lo
-stesso limite, con un prompt di 64 token: RSS di picco 807.812 kB, nessun OOM.
+capacità pianificata (`memory-cgroup-1g-c12277-p64.json`) è stata costruita ed eseguita sotto lo
+stesso limite, con un prompt di 64 token: RSS di picco 807.584 kB, nessun OOM.
 
 I due piani confermano i valori dell'ADR 0001 per byte di KV per token: 49.152 B per il 0.5B. I
 test del piano (`tests_inwime/test_capacity.py`) verificano anche il 7B con la geometria della sua
@@ -99,11 +103,16 @@ stati provati in locale e scartati.
 In locale (RSS da `/proc/self/status`, picco azzerato con `/proc/self/clear_refs` dopo la
 costruzione della sessione; misure in kB, risoluzione di una pagina):
 
-| Run | RSS aggiunta dalla sessione | Piano di sessione | Picco aggiunto dal prefill | Prefill |
-|---|---|---|---|---|
-| capacità 1.024, prompt 64 | 56.045.568 B | 58.957.195 B | 0 B | 11,9 s |
-| capacità 16.384, prompt 64 | 811.151.360 B | 814.054.795 B | 0 B | 12,0 s |
-| capacità 16.384, prompt 512 | 811.151.360 B | 814.054.795 B | 4.096 B | 100,9 s |
+| Run | RSS aggiunta dalla sessione | Piano di sessione | Picco aggiunto dal prefill | Pesi letti dal prefill | Letture da dispositivo | Prefill |
+|---|---|---|---|---|---|---|
+| capacità 1.024, prompt 64 | 56.045.568 B | 58.957.195 B | 0 B | 1.703.974.656 B | 0 B | 13,2 s |
+| capacità 16.384, prompt 64 | 811.151.360 B | 814.054.795 B | 0 B | 1.703.974.656 B | 0 B | 12,7 s |
+| capacità 16.384, prompt 512 | 811.151.360 B | 814.054.795 B | 4.096 B | 11.725.899.520 B | 0 B | 99,2 s |
+| cgroup 1 GiB, capacità 12.277, prompt 64 | 609.251.328 B | 612.154.675 B | 0 B | 1.703.974.656 B | 0 B | 12,8 s |
+
+«Pesi letti» sono i byte letti dal Gestore delle regioni (`inference_read_bytes`): ogni blocco di 32
+posizioni rilegge tutti i pesi, la testa solo per l'ultima posizione. «Letture da dispositivo» è
+`read_bytes` di `/proc/self/io` durante il prefill: 0, perché la cache delle pagine serviva tutto.
 
 Tra capacità 1.024 e 16.384 la RSS della sessione cresce di 755.105.792 B. La KV e i token del piano
 crescono di 755.097.600 B. La differenza è di 8 KiB, sotto la risoluzione delle pagine. A capacità
@@ -120,7 +129,7 @@ già in cache. Temperatura e alimentazione **non misurate**. Memoria e carico pr
 
 Suite storica `tests/`: **1260 passed**, incluso il gate H (`src/` e `inwime_runtime/` invariati), con
 `--basetemp` su disco fisico fuori dal repository come in #41. Suite del prodotto `tests_inwime/`:
-294 passed, 2 skipped (librerie pacchettizzate assenti nel checkout di sorgente; la CI le esegue).
+295 passed, 2 skipped (librerie pacchettizzate assenti nel checkout di sorgente; la CI le esegue).
 
 ## Configurazione certificata
 
@@ -148,8 +157,8 @@ Suite storica `tests/`: **1260 passed**, incluso il gate H (`src/` e `inwime_run
     systemd-run --user --scope --quiet --collect -p MemoryMax=1G -p MemorySwapMax=0 -- \
         .venv-product/bin/python -m tools.additive42_memory plan --output results/issue42/plan-cgroup-1g.json
     systemd-run --user --scope --quiet --collect -p MemoryMax=1G -p MemorySwapMax=0 -- \
-        .venv-product/bin/python -m tools.additive42_memory memory --capacity 12280 --prompt 64 \
-        --output results/issue42/memory-cgroup-1g-c12280-p64.json
+        .venv-product/bin/python -m tools.additive42_memory memory --capacity 12277 --prompt 64 \
+        --output results/issue42/memory-cgroup-1g-c12277-p64.json
     .venv-product/bin/python -m tools.additive42_memory memory --capacity 16384 --prompt 512 \
         --output results/issue42/memory-c16384-p512.json      # e così per gli altri run
     .venv-product/bin/python -m tools.additive42_memory reuse --output results/issue42/reuse.json

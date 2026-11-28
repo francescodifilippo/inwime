@@ -16,15 +16,15 @@
     }
   ],
   "common": 60,
-  "divergence_seconds": 7.22038137097843,
+  "divergence_seconds": 7.17094040196389,
   "extension_tokens": 64,
   "host": {
     "cpus": 20,
     "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
     "load_average_before": [
-      1.0615234375,
-      1.00341796875,
-      0.6318359375
+      1.072265625,
+      0.9150390625,
+      0.8115234375
     ],
     "machine": "x86_64",
     "python": "3.14.4",
@@ -76,11 +76,15 @@
       "path": "build/libinwime_ops.so",
       "status": "ok"
     },
-    "seconds": 1.769134690053761
+    "seconds": 1.8230944070965052
   },
   "model": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775",
   "part": "reuse",
   "prompt_sha256": "7223e714677d57c0bbd7761b818da147005d86f98ff466cea409db3e6962a07c",
+  "session_reads": {
+    "device_bytes_whole_part": 0,
+    "weight_bytes": 6573459456
+  },
   "tokens_a": 96,
   "tokens_b": 96,
   "verdict": "PASS",
