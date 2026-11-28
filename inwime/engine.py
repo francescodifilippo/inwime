@@ -43,7 +43,7 @@ from inwime_runtime.safetensors_source import SafetensorsSource
 from inwime_runtime.tokenizer import LlamaTokenizer
 
 from . import capacity, catalog, chat, gate, kernel, probe, snapshot
-from .additive import DEFAULT_BLOCK, AdditiveQwen2Runtime, CancelSignal, additive_plan
+from .additive import AdditiveQwen2Runtime, CancelSignal, session_plan
 from .qwen2_tied import qwen2_catalog
 from .generation import Sampling, TextStream
 
@@ -280,7 +280,7 @@ class Coordinatore:
             self.capacity_plan = capacity.plan(
                 lambda tokens: self._plan(adapter, tokens), context=adapter.spec.context,
                 upper_limit=self.max_context if self.max_context is not None
-                else capacity.upper_limit(*self._identity()), memory=probe.memory(),
+                else capacity.certified_upper_limit(*self._identity()), memory=probe.memory(),
                 reserve_bytes=self.reserve_bytes)
         except capacity.CapacityError as error:
             raise NotServable('capacity plan: %s' % error) from error
@@ -296,18 +296,17 @@ class Coordinatore:
         """The memory plan of a session of `tokens` positions on the active Percorso computazionale."""
         if self.path == 'frozen':
             return llama_plan(adapter, tokens, TILE_ELEMENTS, READ_ELEMENTS, 'sync')
-        return additive_plan(adapter, tokens, min(DEFAULT_BLOCK, tokens), False, TILE_ELEMENTS,
-                             READ_ELEMENTS)
+        return session_plan(adapter, tokens, tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
 
-    def _session(self, capacity, integrity):
+    def _session(self, positions, integrity):
         # An imported directory is read again for each session, as `Qwen2Runtime` does.
         adapter = (self.catalog if self.catalog is not None
                    else qwen2_catalog(SafetensorsSource(self.directory)))
         tiles = dict(tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
         if self.path == 'frozen':
-            return CatalogQwen2Runtime(adapter, capacity, integrity=integrity, math_backend=self.math,
+            return CatalogQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
                                        **tiles)
-        return AdditiveQwen2Runtime(adapter, capacity, integrity=integrity, math_backend=self.math,
+        return AdditiveQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
                                     ops=self.ops, **tiles)
 
     # -- requests -----------------------------------------------------------------------------

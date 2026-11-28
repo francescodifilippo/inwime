@@ -11,7 +11,7 @@ import pytest
 
 from fakehost import FakeHost, GIB
 from inwime import capacity, probe
-from inwime.additive import DEFAULT_BLOCK, additive_plan
+from inwime.additive import session_plan
 from inwime_runtime.llama import LlamaSpec
 
 MIB = 1024**2
@@ -24,7 +24,7 @@ QWEN25_7B = LlamaSpec(3584, 18944, 28, 28, 4, 152064, 32768, 1e-6, 1000000.0)
 def additive(spec, bootstrap_bytes=4*MIB):
     """The plan of the Motore's additive session over a catalog of this geometry."""
     catalog = SimpleNamespace(spec=spec, bootstrap_bytes=bootstrap_bytes)
-    return lambda tokens: additive_plan(catalog, tokens, min(DEFAULT_BLOCK, tokens), False, 262144, 262144)
+    return lambda tokens: session_plan(catalog, tokens)
 
 
 def host_memory(tmp_path, *, available, limit=None, current=None):
@@ -100,7 +100,8 @@ def test_a_budget_below_one_token_is_refused_with_the_missing_bytes(tmp_path):
 
 
 def test_the_certified_checkpoints_carry_their_upper_limits():
-    assert capacity.upper_limit('Qwen/Qwen2.5-0.5B-Instruct', '7ae557604adf67be50417f59c2c2f167def9a775') == 16384
-    assert capacity.upper_limit('Qwen/Qwen2.5-7B-Instruct', 'a09a35458c702b33eeacc393d103063234e8bc28') == 8192
-    assert capacity.upper_limit('Qwen/Qwen2.5-7B-Instruct', '0'*40) is None     # another Revisione
-    assert capacity.upper_limit(None, None) is None                            # an imported directory
+    limit = capacity.certified_upper_limit
+    assert limit('Qwen/Qwen2.5-0.5B-Instruct', '7ae557604adf67be50417f59c2c2f167def9a775') == 16384
+    assert limit('Qwen/Qwen2.5-7B-Instruct', 'a09a35458c702b33eeacc393d103063234e8bc28') == 8192
+    assert limit('Qwen/Qwen2.5-7B-Instruct', '0'*40) is None                   # another Revisione
+    assert limit(None, None) is None                                           # an imported directory

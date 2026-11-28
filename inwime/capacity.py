@@ -52,7 +52,7 @@ class CapacityPlan:
                 'required_bytes': dict(self.required), 'total_bytes': self.total_bytes}
 
 
-def upper_limit(repo_id, revision):
+def certified_upper_limit(repo_id, revision):
     """The configured upper limit of a certified Checkpoint at its certified Revisione, else None."""
     return next((t.context_limit for t in evidence.CERTIFICATION_TARGETS
                  if (t.repo_id, t.revision) == (repo_id, revision)), None)
@@ -70,21 +70,22 @@ def plan(session_plan, *, context, upper_limit, memory, reserve_bytes=DEFAULT_RE
                             'cgroup limit is unreadable%s): no capacity plan, hence no context capacity'
                             % ('; at most %d bytes' % bound if bound is not None else ''))
     group = memory.get('cgroup') or {}
-    budget = available-reserve_bytes-retained_bytes
+    budget = available-reserve_bytes      # CapacityPlan.budget_bytes
 
     def required(tokens):
+        """Bytes per category of the session, plus what the prefix cache retains."""
         return dict(session_plan(tokens).required, cache=retained_bytes)
 
     def fits(tokens):
-        return sum(session_plan(tokens).required.values()) <= budget
+        return sum(required(tokens).values()) <= budget
 
     ceiling = context if upper_limit is None else min(context, upper_limit)
     if not fits(1):
-        raise CapacityError('a session of one token needs %d bytes; the application memory available is '
-                            '%d bytes, minus a reserve of %d bytes%s'
-                            % (sum(session_plan(1).required.values()), available, reserve_bytes,
-                               ' and %d bytes retained by the prefix cache' % retained_bytes
-                               if retained_bytes else ''))
+        raise CapacityError('a session of one token needs %d bytes%s; the application memory available is '
+                            '%d bytes, minus a reserve of %d bytes'
+                            % (sum(session_plan(1).required.values()),
+                               ' besides %d bytes retained by the prefix cache' % retained_bytes
+                               if retained_bytes else '', available, reserve_bytes))
     low, high = 1, ceiling          # fits(low); the answer is in low .. high
     while low < high:
         middle = (low+high+1)//2

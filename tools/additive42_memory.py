@@ -9,6 +9,9 @@ Three parts, each run as its own process so that its RSS is its own:
   cut). Measured separately from /proc/self/status: the RSS the session adds when it is built
   (its arenas: the KV above all, zero-filled hence resident) and the peak RSS the prefill adds on
   top (activations and transients), after the peak is reset through /proc/self/clear_refs.
+  Reads: the weight bytes the Gestore delle regioni read for the prefill (`inference_read_bytes`)
+  and the bytes the process read from block devices (`read_bytes` of /proc/self/io; 0 when the
+  page cache serves them).
 - `reuse`: on the real Checkpoint, the session is brought to a prompt A, then to a prompt B that
   diverges from A after `--common` tokens (truncation published, only the rest computed); then an
   extension of B is cancelled in its second block and the session is brought to it again. The
@@ -42,6 +45,13 @@ def status_kib(field):
         if line.startswith(field+':'):
             return int(line.split()[1])
     raise KeyError(field)
+
+
+def device_read_bytes():
+    for line in Path('/proc/self/io').read_text().splitlines():
+        if line.startswith('read_bytes:'):
+            return int(line.split()[1])
+    raise KeyError('read_bytes')
 
 
 def reset_peak_rss():
@@ -94,18 +104,21 @@ def memory(args):
     with m._session(args.capacity, 'metadata') as r:
         built = status_kib('VmRSS')
         reset_peak_rss()
+        device = device_read_bytes()
         begun = time.monotonic()
         with r.prefill(ids):
             pass
         seconds = time.monotonic()-begun
         peak = status_kib('VmHWM')
+        reads = dict(weight_bytes=r.stats()['inference_read_bytes'],
+                     device_bytes=device_read_bytes()-device)
         required = dict(r.plan.required)
         block = r.block
     return dict(part='memory', load=load, capacity=args.capacity, prompt_tokens=len(ids), block=block,
                 plan_required_bytes=required,
                 rss_kib=dict(before_session=before, after_session_built=built, prefill_peak=peak),
                 session_growth_bytes=(built-before)*1024, prefill_growth_bytes=(peak-built)*1024,
-                prefill_seconds=seconds)
+                prefill_seconds=seconds, prefill_reads=reads)
 
 
 def state(out):
@@ -138,6 +151,7 @@ def reuse(args):
     extended = b + prompt_ids(m, 2*args.block, offset=2000)
     capacity = len(extended)
     checks = []
+    device = device_read_bytes()
     with m._session(capacity, 'metadata') as r:
         block = r.block
         with r.extend_to(a) as out:
@@ -155,9 +169,12 @@ def reuse(args):
             cancelled = True
         visible = (r.length, r.tokens == tuple(b))
         with r.extend_to(extended) as out:
-            checks.append(('B extended after a cancelled extension', state(out) == fresh(m, capacity, extended)))
+            reused = state(out)
+        weight_bytes = r.stats()['inference_read_bytes']
+        checks.append(('B extended after a cancelled extension', reused == fresh(m, capacity, extended)))
     return dict(part='reuse', load=load, block=block, tokens_a=len(a), tokens_b=len(b), common=args.common,
                 extension_tokens=len(extended)-len(b), divergence_seconds=seconds,
+                session_reads=dict(weight_bytes=weight_bytes, device_bytes_whole_part=device_read_bytes()-device),
                 cancelled=cancelled, visible_after_cancel=dict(length=visible[0], tokens_are_b=visible[1]),
                 checks=[dict(case=c, identical=ok) for c, ok in checks],
                 prompt_sha256=hashlib.sha256(json.dumps(extended).encode()).hexdigest(),

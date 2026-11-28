@@ -170,19 +170,26 @@ def assert_capacity_enforced(server, active, capacity):
     assert status == 200, body
 
 
-def session_bytes(checkpoint, tokens):
-    """The memory plan of the Motore's additive session over the fixture at that capacity."""
-    from inwime.additive import DEFAULT_BLOCK, additive_plan
+def session_bytes(checkpoint, tokens, path):
+    """The memory plan of the Motore's session over the fixture at that capacity, on that path."""
+    from inwime.additive import session_plan
+    from inwime.engine import READ_ELEMENTS, TILE_ELEMENTS
     from inwime.qwen2_tied import qwen2_catalog
+    from inwime_runtime.llama import llama_plan
     from inwime_runtime.safetensors_source import SafetensorsSource
     catalog = qwen2_catalog(SafetensorsSource(checkpoint))
-    return additive_plan(catalog, tokens, min(DEFAULT_BLOCK, tokens), False, 262144, 262144).total
+    if path == 'frozen':
+        return llama_plan(catalog, tokens, TILE_ELEMENTS, READ_ELEMENTS, 'sync').total
+    return session_plan(catalog, tokens, tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS).total
 
 
-def test_the_capacity_is_bound_by_the_memory_plan(run, home, active, checkpoint):
-    # Application memory for exactly a 32-token session once the 1 MiB reserve is set aside.
-    memory = session_bytes(checkpoint, 32)+1024**2
-    s = Server(run, home, ('--memory-reserve-mib', '1'), env={'INWIME_FAKE_MEMORY_BYTES': str(memory)})
+@pytest.mark.parametrize('path', ['additive', 'frozen'])
+def test_the_capacity_is_bound_by_the_memory_plan_of_the_active_path(run, home, active, checkpoint, path):
+    # Application memory for exactly a 32-token session once the 1 MiB reserve is set aside. The
+    # frozen path keeps logits and hidden states for every position: its 32 tokens cost more.
+    memory = session_bytes(checkpoint, 32, path)+1024**2
+    s = Server(run, home, ('--memory-reserve-mib', '1'),
+               env={'INWIME_FAKE_MEMORY_BYTES': str(memory), 'INWIME_COMPUTE_PATH': path})
     try:
         assert capacity_of(s) == (32, 'memory')
         assert_capacity_enforced(s, active, 32)

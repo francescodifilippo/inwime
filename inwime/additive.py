@@ -84,6 +84,19 @@ def additive_plan(catalog, capacity, block, all_logits, tile_elements, read_elem
     return Plan(arrays, required, capacity, tile_elements, read_elements)
 
 
+def session_block(capacity, block=DEFAULT_BLOCK):
+    """Positions per block of a session: never more than its capacity."""
+    return min(block, capacity) if type(block) is int and type(capacity) is int else block
+
+
+def session_plan(catalog, capacity, *, block=DEFAULT_BLOCK, all_logits=False, tile_elements=262144,
+                 read_elements=262144):
+    """The memory plan a session of `capacity` positions reserves (what `AdditiveQwen2Runtime`
+    allocates with the same arguments): the one source of the capacity plan too."""
+    return additive_plan(catalog, capacity, session_block(capacity, block), bool(all_logits),
+                         tile_elements, read_elements)
+
+
 class AdditiveResult:
     """Borrowed read-only views of the last call, valid until release; one result at a time."""
 
@@ -136,10 +149,10 @@ class AdditiveQwen2Runtime:
         `backend`: the file backend of the Gestore delle regioni (None: its own)."""
         self.catalog = catalog
         self.spec, self.capacity = catalog.spec, capacity
-        self.block = min(block, capacity) if type(block) is int and type(capacity) is int else block
+        self.block = session_block(capacity, block)
         self.all_logits = bool(all_logits)
-        self.plan = additive_plan(catalog, capacity, self.block, self.all_logits, tile_elements,
-                                  read_elements)
+        self.plan = session_plan(catalog, capacity, block=block, all_logits=all_logits,
+                                 tile_elements=tile_elements, read_elements=read_elements)
         reference = operators.PythonOps()
         self.ops = {name: reference for name in operators.NAMES} | dict(ops or {})
         self.math_backend = math_backend
