@@ -21,8 +21,12 @@ loops), and publishes nothing.
 
 Tokens are chosen by `generation.Sampling` on the FP64 logits of the last position; at temperature 0 it is the
 M10 greedy rule of `inwime_runtime.tokenizer.greedy` (the lowest token id wins a tie). Chat
-prompts are rendered by Transformers (`chat.py`). The context capacity is the Checkpoint's
-`max_position_embeddings`; the memory-based capacity plan comes with #42.
+prompts are rendered by Transformers (`chat.py`). The context capacity comes from the capacity
+plan (`capacity.py`, #42), made once the model is loaded: the largest number of tokens whose session
+plan, on the active Percorso computazionale, fits the application memory left, minus a reserve,
+never above the Checkpoint's context or its upper limit (`--max-context`, else the certified
+default). A request needing more positions gets HTTP 400 `context_length_exceeded` before it is
+queued.
 """
 import collections
 from concurrent.futures import CancelledError, Future
@@ -38,16 +42,18 @@ from inwime_runtime.qwen2 import Qwen2Runtime
 from inwime_runtime.safetensors_source import SafetensorsSource
 from inwime_runtime.tokenizer import LlamaTokenizer
 
-from . import catalog, chat, gate, kernel, snapshot
-from .additive import AdditiveQwen2Runtime, CancelSignal
+from . import capacity, catalog, chat, gate, kernel, probe, snapshot
+from .additive import DEFAULT_BLOCK, AdditiveQwen2Runtime, CancelSignal, additive_plan
 from .qwen2_tied import qwen2_catalog
 from .generation import Sampling, TextStream
 
 
-# Chat token limit when the client sets none. OpenAI's is the rest of the context, but a session
-# reserves FP64 KV for its whole capacity (prompt + limit): for a 32k-context Qwen2.5-7B that
-# would be gigabytes. Until the capacity plan (#42), a fixed limit.
+# Chat token limit when the client sets none. OpenAI's is the rest of the context; here a session
+# reserves FP64 KV for prompt + limit, so a fixed limit keeps short chats cheap. The capacity plan
+# bounds both anyway.
 DEFAULT_CHAT_MAX_TOKENS = 512
+
+TILE_ELEMENTS = READ_ELEMENTS = 262144     # the sessions' weight tile and read size
 
 DEFAULT_QUEUE_SIZE = 4            # requests waiting behind the one in progress
 
@@ -108,16 +114,20 @@ class Coordinatore:
     _instance = None
     _guard = threading.Lock()
 
-    def __init__(self, model_id, directory, manifest=None, queue_size=DEFAULT_QUEUE_SIZE):
+    def __init__(self, model_id, directory, manifest=None, queue_size=DEFAULT_QUEUE_SIZE, *,
+                 max_context=None, reserve_bytes=capacity.DEFAULT_RESERVE_BYTES):
         """`manifest`: the install manifest of a Checkpoint in the Hugging Face cache; None for an
         imported directory in the frozen loader's format. `queue_size`: requests that may wait
-        behind the one in progress."""
+        behind the one in progress. `max_context`: upper limit of the context capacity (None: the
+        certified default of the Checkpoint, else its context). `reserve_bytes`: application
+        memory the capacity plan leaves to transient allocations."""
         with Coordinatore._guard:
             if Coordinatore._instance is not None:
                 raise RuntimeError('a Coordinatore already exists in this process')
             Coordinatore._instance = self
         self.model_id, self.directory, self.manifest = model_id, Path(directory), manifest
         self.queue_size = queue_size
+        self.max_context, self.reserve_bytes = max_context, reserve_bytes
         self.catalog = None
         self._queue_lock = threading.Condition()
         self._waiting = collections.deque()
@@ -247,7 +257,7 @@ class Coordinatore:
                 self.catalog = qwen2_catalog(snapshot.snapshot_source(self.manifest))
             with self._session(1, 'full') as runtime:
                 self.verified = dict(runtime.control.stamps)
-                self.context = runtime.spec.context
+                adapter = runtime.catalog
                 stats = runtime.control.stats()
                 self.integrity_read_bytes = stats['integrity_read_bytes']
                 self.integrity_read_ns = stats['integrity_read_ns']
@@ -265,15 +275,40 @@ class Coordinatore:
             self.generation_config = {}
         if not isinstance(self.generation_config, dict):
             self.generation_config = {}
+        # Planned last, once everything the process keeps for the model is resident.
+        try:
+            self.capacity_plan = capacity.plan(
+                lambda tokens: self._plan(adapter, tokens), context=adapter.spec.context,
+                upper_limit=self.max_context if self.max_context is not None
+                else capacity.upper_limit(*self._identity()), memory=probe.memory(),
+                reserve_bytes=self.reserve_bytes)
+        except capacity.CapacityError as error:
+            raise NotServable('capacity plan: %s' % error) from error
+        self.context = self.capacity_plan.capacity
+
+    def _identity(self):
+        """(repository, Revisione) of an installed Checkpoint; (None, None) for an imported one."""
+        if self.manifest is None:
+            return None, None
+        return self.manifest.get('repo_id'), self.manifest.get('revision')
+
+    def _plan(self, adapter, tokens):
+        """The memory plan of a session of `tokens` positions on the active Percorso computazionale."""
+        if self.path == 'frozen':
+            return llama_plan(adapter, tokens, TILE_ELEMENTS, READ_ELEMENTS, 'sync')
+        return additive_plan(adapter, tokens, min(DEFAULT_BLOCK, tokens), False, TILE_ELEMENTS,
+                             READ_ELEMENTS)
 
     def _session(self, capacity, integrity):
         # An imported directory is read again for each session, as `Qwen2Runtime` does.
         adapter = (self.catalog if self.catalog is not None
                    else qwen2_catalog(SafetensorsSource(self.directory)))
+        tiles = dict(tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
         if self.path == 'frozen':
-            return CatalogQwen2Runtime(adapter, capacity, integrity=integrity, math_backend=self.math)
+            return CatalogQwen2Runtime(adapter, capacity, integrity=integrity, math_backend=self.math,
+                                       **tiles)
         return AdditiveQwen2Runtime(adapter, capacity, integrity=integrity, math_backend=self.math,
-                                    ops=self.ops)
+                                    ops=self.ops, **tiles)
 
     # -- requests -----------------------------------------------------------------------------
     #

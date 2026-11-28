@@ -148,6 +148,66 @@ def test_completion_stops_at_eos_without_emitting_it(server, active):
     assert body['usage'] == {'prompt_tokens': 2, 'completion_tokens': 4, 'total_tokens': 6}
 
 
+def capacity_of(server):
+    """The context capacity and its bound, as the start-up banner reports the capacity plan."""
+    import re
+    found = re.search(r'context capacity: (\d+) tokens, bound by (\w+)', ''.join(server.banner))
+    assert found, server.banner
+    return int(found.group(1)), found.group(2)
+
+
+def assert_capacity_enforced(server, active, capacity):
+    """A request needing capacity+1 positions is refused before inference; one needing exactly
+    capacity is served. Positions: prompt + max_tokens - 1 (the last token is never fed back)."""
+    prompt = 't3 t5 t7 t11'                       # 4 tokens
+    status, body = server.request('POST', '/v1/completions',
+                                  {'model': active, 'prompt': prompt, 'max_tokens': capacity-3})
+    assert status == 400
+    assert_openai_error(body, 'context_length_exceeded')
+    assert str(capacity) in body['error']['message']
+    status, body = server.request('POST', '/v1/completions',
+                                  {'model': active, 'prompt': prompt, 'max_tokens': capacity-4})
+    assert status == 200, body
+
+
+def session_bytes(checkpoint, tokens):
+    """The memory plan of the Motore's additive session over the fixture at that capacity."""
+    from inwime.additive import DEFAULT_BLOCK, additive_plan
+    from inwime.qwen2_tied import qwen2_catalog
+    from inwime_runtime.safetensors_source import SafetensorsSource
+    catalog = qwen2_catalog(SafetensorsSource(checkpoint))
+    return additive_plan(catalog, tokens, min(DEFAULT_BLOCK, tokens), False, 262144, 262144).total
+
+
+def test_the_capacity_is_bound_by_the_memory_plan(run, home, active, checkpoint):
+    # Application memory for exactly a 32-token session once the 1 MiB reserve is set aside.
+    memory = session_bytes(checkpoint, 32)+1024**2
+    s = Server(run, home, ('--memory-reserve-mib', '1'), env={'INWIME_FAKE_MEMORY_BYTES': str(memory)})
+    try:
+        assert capacity_of(s) == (32, 'memory')
+        assert_capacity_enforced(s, active, 32)
+    finally:
+        s.stop()
+
+
+def test_a_configured_upper_limit_bounds_the_capacity(run, home, active):
+    s = Server(run, home, ('--max-context', '16'))
+    try:
+        assert capacity_of(s) == (16, 'upper_limit')
+        assert_capacity_enforced(s, active, 16)
+    finally:
+        s.stop()
+
+
+@pytest.mark.parametrize('memory, reason', [('unknown', 'application memory cannot be measured'),
+                                            (str(100*1024**2), 'a session of one token needs')])  # below the default reserve
+def test_serve_refuses_to_start_without_a_feasible_capacity_plan(run, home, active, memory, reason):
+    refused = serve_command(run, home, env={'INWIME_FAKE_MEMORY_BYTES': memory})
+    assert refused.returncode == 13, refused.stderr
+    assert 'cannot be served' in refused.stderr and reason in refused.stderr
+    assert 'Traceback' not in refused.stderr and 'listening' not in refused.stdout
+
+
 def test_requests_beyond_the_context_are_rejected_before_inference(server, active):
     # The fixture's max_position_embeddings is 64: 4 prompt tokens + 60 fit, + 61 do not.
     status, body = server.request('POST', '/v1/completions',
@@ -251,9 +311,9 @@ def test_concurrent_requests_each_get_their_own_frozen_result(server, active, ch
         assert body['choices'][0]['text'] == tokenizer.decode(ids[:-1] if reference['stopped_on_eos'] else ids)
 
 
-def serve_command(run, home, *args):
+def serve_command(run, home, *args, env=None):
     return subprocess.run([sys.executable, '-m', 'inwime', 'serve', '--port', '0', *args], capture_output=True,
-                          text=True, env=run.environment(), cwd=home, timeout=60)
+                          text=True, env=run.environment(env=env), cwd=home, timeout=60)
 
 
 def test_a_non_loopback_address_needs_an_explicit_choice(run, home, active):
