@@ -79,6 +79,13 @@ def build_parser():
                    help='at SIGINT or SIGTERM, time left to the inference in progress before it is '
                    'cancelled; waiting requests get HTTP 503 shutting_down at once (default: %g)'
                    % server.DEFAULT_SHUTDOWN_GRACE_SECONDS)
+    v.add_argument('--max-context', type=int, default=None, metavar='TOKENS',
+                   help='upper limit of the context capacity; the capacity plan may lower it to what the '
+                   'memory allows (default: 16384 for the certified Qwen2.5-0.5B-Instruct, 8192 for '
+                   'Qwen2.5-7B-Instruct, else the model context)')
+    v.add_argument('--memory-reserve-mib', type=float, default=server.DEFAULT_RESERVE_BYTES/2**20,
+                   help='application memory the capacity plan leaves to transient allocations '
+                   '(default: %g)' % (server.DEFAULT_RESERVE_BYTES/2**20))
     return parser
 
 
@@ -93,11 +100,17 @@ def serve_main(parser, args):
         parser.error('--max-request-seconds must be a positive number of seconds')
     if not 0 <= args.shutdown_grace_seconds < math.inf:
         parser.error('--shutdown-grace-seconds must be a non-negative number of seconds')
+    if args.max_context is not None and args.max_context < 1:
+        parser.error('--max-context must be a positive number of tokens')
+    if not 0 <= args.memory_reserve_mib < math.inf:
+        parser.error('--memory-reserve-mib must be a non-negative number')
     try:
         return server.serve(args.host, args.port, args.allow_non_loopback,
                             keepalive_seconds=args.keepalive_seconds, queue_size=args.queue_size,
                             max_request_seconds=args.max_request_seconds,
-                            shutdown_grace_seconds=args.shutdown_grace_seconds)
+                            shutdown_grace_seconds=args.shutdown_grace_seconds,
+                            max_context=args.max_context,
+                            reserve_bytes=int(args.memory_reserve_mib*2**20))
     except server.ServeError as error:
         sys.stderr.write('inwime: %s\n' % catalog.printable(error))
         return error.exit_status

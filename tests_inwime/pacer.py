@@ -21,7 +21,7 @@ Gate files in INWIME_PACER_DIR, checked at every `check_cancelled` of the runtim
 - `cancel seen prefill|decode`: the cancellation event was set while the worker waited at a gate;
 - `cancelled prefill|decode`: the runtime raised CancelledError;
 - `failed prefill|decode`: the runtime raised another exception;
-- `closed length=<published KV length> failed=<bool>`: a runtime session was closed.
+- `closed length=<published KV length>`: a runtime session was closed.
 """
 from concurrent.futures import CancelledError
 import os
@@ -90,7 +90,7 @@ def check_cancelled(self):
 def recorded_close(original):
     def close(self):
         original(self)
-        record('closed length=%d failed=%s' % (self.length, self.failed))
+        record('closed length=%d' % self.length)
     return close
 
 

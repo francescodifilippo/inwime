@@ -59,3 +59,8 @@ socket.socket.connect_ex = connect_ex
 if os.environ.get('INWIME_FAKE_FREE_BYTES'):
     import fakestorage
     fakestorage.install()
+
+# Test-only fake of the application memory seen by the capacity plan (fakememory.py).
+if os.environ.get('INWIME_FAKE_MEMORY_BYTES'):
+    import fakememory
+    fakememory.install()

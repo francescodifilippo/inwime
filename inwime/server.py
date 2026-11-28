@@ -36,6 +36,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import catalog, chat, registry
+from .capacity import DEFAULT_RESERVE_BYTES
 from .engine import DEFAULT_QUEUE_SIZE, Coordinatore, EngineError, NotServable
 from .generation import SamplingError, client_parameters
 
@@ -478,7 +479,8 @@ def bind(host, port):
 
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sys.stdout,
           keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, queue_size=DEFAULT_QUEUE_SIZE, max_request_seconds=None,
-          shutdown_grace_seconds=DEFAULT_SHUTDOWN_GRACE_SECONDS):
+          shutdown_grace_seconds=DEFAULT_SHUTDOWN_GRACE_SECONDS, max_context=None,
+          reserve_bytes=DEFAULT_RESERVE_BYTES):
     import uvicorn
 
     class Server(uvicorn.Server):
@@ -508,7 +510,8 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
                              '`inwime models install %s`' % (record['id'], record['id']))
     key = api_key()
     try:
-        coordinatore = Coordinatore(record['id'], record['path'], manifest, queue_size)
+        coordinatore = Coordinatore(record['id'], record['path'], manifest, queue_size,
+                                    max_context=max_context, reserve_bytes=reserve_bytes)
     except NotServable as error:
         raise ServeError(13, 'the active model %s cannot be served: %s' % (record['id'], error)) from error
     try:
@@ -519,6 +522,11 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
                                                                          coordinatore.math.name)) + '\n')
         out.write('start-up SHA256 check of the weights: %d bytes read in %.1f s\n'
                   % (coordinatore.integrity_read_bytes, coordinatore.integrity_read_ns/1e9))
+        plan = coordinatore.capacity_plan
+        out.write('context capacity: %d tokens, bound by %s (session plan %d bytes, KV %d bytes; budget '
+                  '%d bytes = application memory available %d - reserve %d)\n'
+                  % (plan.capacity, plan.bound, plan.total_bytes, plan.required['kv'], plan.budget_bytes,
+                     plan.available_bytes, plan.reserve_bytes))
         out.write(catalog.printable('API key file: %s (send it as "Authorization: Bearer <key>")'
                                     % key_path()) + '\n')
         if not is_loopback(host):
