@@ -1,4 +1,5 @@
-"""Percorso additivo A (#41, ADR 0001): Qwen2 prefill in blocks of positions, native operators.
+"""Percorso additivo (ADR 0001): Qwen2 prefill in blocks of positions, native operators (#41),
+one KV bank with explicit truncation (#42).
 
 `AdditiveQwen2Runtime` runs the Qwen2 forward of the frozen `Qwen2Runtime` (tied head through
 `qwen2_tied`, untied through the frozen catalog) with three differences, none of which changes a
@@ -15,11 +16,15 @@ bit of the results:
   them as they are computed. The only arena that grows with the context is the KV, sized by
   `capacity`.
 
-The KV has a single bank (#41 grill decision): a call writes its positions after the published
-length, and the commit publishes the new length. Any error or cancellation leaves the published
-length (nothing written past it is visible) and fails the session, as the frozen fail-stop
-contract does. Truncation on a diverging prefix, the six rollback scenarios and the capacity plan
-come with #42.
+The KV has a single bank, with no copy and no second bank. A call writes its positions (and
+their tokens) after the published length, and the commit publishes the new length: one reference
+update, the only commit point. `truncate` publishes a shorter length; the rows past it are
+invalidated, never declared preserved. `extend_to` brings the session to a token sequence: it keeps
+the longest published prefix, publishes the truncation of the rest *before* writing anything
+(strategy 2 of ADR 0001), and computes only the remaining tokens, so every computation is a pure
+extension. Any error or cancellation leaves the last published state (the truncation, if one was
+published) and the session usable: nothing written past the published length is visible, and the
+next call overwrites it.
 
 Weight I/O, leases and memory reservations stay with the frozen Gestore delle regioni
 (`core.Coordinator`), unchanged; BF16 expansion is its `math_backend` (the pinned kernel or the
@@ -71,10 +76,11 @@ def additive_plan(catalog, capacity, block, all_logits, tile_elements, read_elem
     arrays['denominators'] = ('accumulators', block, 'd')
     arrays['logits'] = ('output', (block if all_logits else 1)*c.vocab, 'd')
     arrays['kv'] = ('kv', c.layers*2*capacity*c.kv_width, 'd')
+    arrays['tokens'] = ('metadata', capacity, 'q')      # the token of each KV position
     required = dict.fromkeys(CATEGORIES, 0)
     for category, count, code in arrays.values():
         required[category] += count*array(code).itemsize
-    required['metadata'] = catalog.bootstrap_bytes + deep_size(arrays) + 65536
+    required['metadata'] += catalog.bootstrap_bytes + deep_size(arrays) + 65536
     return Plan(arrays, required, capacity, tile_elements, read_elements)
 
 
@@ -122,11 +128,12 @@ class AdditiveResult:
 
 
 class AdditiveQwen2Runtime:
-    """One bounded fail-stop session over a Qwen2 catalog (tied or untied head)."""
+    """One bounded session over a Qwen2 catalog (tied or untied head) and its single KV bank."""
 
     def __init__(self, catalog, capacity, *, integrity, math_backend, ops=None, block=DEFAULT_BLOCK,
-                 all_logits=False, tile_elements=262144, read_elements=262144):
-        """`ops`: operator name -> implementation (`inwime.ops`); None: the Python reference for all."""
+                 all_logits=False, tile_elements=262144, read_elements=262144, backend=None):
+        """`ops`: operator name -> implementation (`inwime.ops`); None: the Python reference for all.
+        `backend`: the file backend of the Gestore delle regioni (None: its own)."""
         self.catalog = catalog
         self.spec, self.capacity = catalog.spec, capacity
         self.block = min(block, capacity) if type(block) is int and type(capacity) is int else block
@@ -136,11 +143,11 @@ class AdditiveQwen2Runtime:
         reference = operators.PythonOps()
         self.ops = {name: reference for name in operators.NAMES} | dict(ops or {})
         self.math_backend = math_backend
-        self.control = Coordinator(catalog, self.plan, None, None, integrity=integrity,
+        self.control = Coordinator(catalog, self.plan, None, backend, integrity=integrity,
                                    math_backend=math_backend)
         self._published = (0, 0)          # (length, version), one reference update
         self._flag = ctypes.c_int(0)      # for a cancel_event that is not a CancelSignal
-        self.running = self.failed = self.result_open = self.closed = False
+        self.running = self.result_open = self.closed = False
 
     @property
     def length(self):
@@ -149,6 +156,11 @@ class AdditiveQwen2Runtime:
     @property
     def version(self):
         return self._published[1]
+
+    @property
+    def tokens(self):
+        """The tokens of the published KV positions."""
+        return tuple(self.control.buffers['tokens'][:self.length])
 
     # -- operators ------------------------------------------------------------------------------
 
@@ -259,18 +271,47 @@ class AdditiveQwen2Runtime:
                 trace.logit(first+P-1, memoryview(b['logits'])[:c.vocab].toreadonly())
         return 0
 
+    def _check_idle(self):
+        self.control.check_thread()
+        if self.closed:
+            raise RuntimeError('closed session')
+        if self.running or self.result_open or self.control.active:
+            raise RuntimeError('release the previous result/region before executing')
+
+    def _check_tokens(self, tokens, length):
+        if (not isinstance(tokens, (tuple, list)) or not tokens
+                or len(tokens)+length > self.capacity
+                or any(type(t) is not int or not 0 <= t < self.spec.vocab for t in tokens)):
+            raise ValueError('invalid token sequence or session capacity exceeded')
+
+    def truncate(self, length):
+        """Publish `length` as the new length: the positions past it are invalidated."""
+        self._check_idle()
+        if type(length) is not int or not 0 <= length <= self.length:
+            raise ValueError('truncation must keep 0 .. %d positions' % self.length)
+        self._published = (length, self.version+1)
+
+    def extend_to(self, tokens, *, cancel_event=None, trace=None):
+        """Bring the session to `tokens` and return the result of their last position.
+
+        Keeps the longest published prefix of `tokens`, short of the last token (its logits are
+        computed); if that is shorter than the published length, publishes the truncation before
+        writing anything; then prefills the remaining tokens as a pure extension."""
+        self._check_idle()
+        self._check_tokens(tokens, 0)
+        published = self.control.buffers['tokens']
+        keep, limit = 0, min(self.length, len(tokens)-1)
+        while keep < limit and published[keep] == tokens[keep]:
+            keep += 1
+        if keep < self.length:
+            self.truncate(keep)
+        return self.prefill(tokens[keep:], cancel_event=cancel_event, trace=trace)
+
     def prefill(self, tokens, *, cancel_event=None, trace=None):
         """Append `tokens` to the session. `trace`: an object with `residual(layer, position,
         values)` and `logit(position, values)`, called with read-only views to copy at once."""
-        self.control.check_thread()
-        if self.closed or self.failed:
-            raise RuntimeError('closed or failed session')
-        if self.running or self.result_open or self.control.active:
-            raise RuntimeError('release the previous result/region before executing')
-        if (not isinstance(tokens, (tuple, list)) or not tokens
-                or len(tokens)+self.length > self.capacity
-                or any(type(t) is not int or not 0 <= t < self.spec.vocab for t in tokens)):
-            raise ValueError('invalid token sequence or session capacity exceeded')
+        self._check_idle()
+        self._check_tokens(tokens, self.length)
         tokens = tuple(tokens)
         flag = getattr(cancel_event, 'flag', None)
         flag = flag if isinstance(flag, ctypes.c_int) else self._flag
@@ -284,6 +325,7 @@ class AdditiveQwen2Runtime:
                 row = self._block(tokens[start:start+self.block], length+start,
                                   start+self.block >= len(tokens), trace, flag)
             self.control.check_cancelled()
+            self.control.buffers['tokens'][length:length+len(tokens)] = array('q', tokens)
             result = AdditiveResult(self, version+1, row)
             self.result_open = True
             # Every written position is ready; publishing the length is the single commit point.
@@ -291,9 +333,9 @@ class AdditiveQwen2Runtime:
             self.running = False
             return result
         except BaseException:
+            # The rows written past the published length stay invisible; the next call overwrites them.
             self._published = (length, version)
             self.result_open = False
-            self.failed = True
             self.running = False
             self.control.abort()
             raise
@@ -307,7 +349,7 @@ class AdditiveQwen2Runtime:
 
     def stats(self):
         return self.control.stats() | {
-            'session_length': self.length, 'session_failed': self.failed, 'block_positions': self.block,
+            'session_length': self.length, 'block_positions': self.block,
             'math_backend': self.math_backend.name if self.math_backend else 'python-fp64-original',
             'operators': {name: self.ops[name].name for name in operators.NAMES}}
 

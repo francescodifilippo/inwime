@@ -136,6 +136,7 @@ def test_temporary_memory_depends_on_the_block_only_and_the_kv_on_the_capacity(h
     assert small['output'] == large['output'] == vocab*8                  # logits of one position
     assert small['workspace'] == large['workspace'] == 0                  # nothing quadratic
     assert (small['kv'], large['kv']) == (layers*2*8*kv_width*8, layers*2*64*kv_width*8)
+    assert large['metadata']-small['metadata'] == 56*8          # the token of each KV position
 
 
 def test_the_block_never_exceeds_the_capacity(heads):
@@ -143,39 +144,165 @@ def test_the_block_never_exceeds_the_capacity(heads):
         assert r.block == 3
 
 
-class CancelAt(Trace):
-    """Sets the cancellation signal when the given layer of the given position is reported."""
+# -- #42: one KV bank, explicit truncation, the six rollback scenarios of ADR 0001 ---------------
+#
+# The reference for every scenario is a new session that prefills the final tokens from position 0
+# in one call: after any truncation, divergence, cancellation or error, the next call must give
+# its bits (logits of the last position and the whole published KV).
 
-    def __init__(self, signal, layer, position, flag_only=False):
+CAPACITY = 10
+FIRST = [3, TINY, 7, 30, 5, TINY]              # the published state the scenarios start from
+DIVERGING = [3, TINY, 7, 12, 2, 9, 4]          # shares 3 tokens with FIRST
+
+
+def session(directory, maths, *, block=2, capacity=CAPACITY, **options):
+    catalog = qwen2_catalog(SafetensorsSource(directory))
+    options.setdefault('ops', ops(maths[1]))
+    return AdditiveQwen2Runtime(catalog, capacity, block=block, integrity='metadata',
+                                math_backend=expand(maths[0]), **options)
+
+
+def state(out):
+    return bytes(out.logits), tuple(bytes(v) for pair in out.kv for v in pair)
+
+
+def fresh(directory, tokens, maths):
+    with session(directory, maths) as r, r.prefill(tokens) as out:
+        return state(out)
+
+
+def published(r):
+    """What a caller can see of the session: its published length and tokens."""
+    return r.length, r.tokens
+
+
+class At(Trace):
+    """Runs `action` once, when the residual of the given layer and position is reported."""
+
+    def __init__(self, layer, position, action):
         super().__init__()
-        self.signal, self.at, self.flag_only = signal, (layer, position), flag_only
+        self.at, self.action = (layer, position), action
 
     def residual(self, layer, position, values):
+        super().residual(layer, position, values)
         if (layer, position) == self.at:
-            if self.flag_only:
-                self.signal.flag.value = 1     # seen only by the operators, not by the runtime
-            else:
-                self.signal.set()
+            self.action()
+
+
+class FailingBackend:
+    """The Gestore delle regioni's file backend, whose next read fails once armed."""
+
+    def __init__(self):
+        from inwime_runtime.core import FileBackend
+        self.inner, self.armed = FileBackend(), False
+
+    def readinto(self, fd, offset, destination):
+        if self.armed:
+            self.armed = False
+            raise OSError(5, 'injected I/O error')
+        return self.inner.readinto(fd, offset, destination)
+
+
+class NonfiniteOnce:
+    """Operators whose next `linear` call reports a nonfinite output once armed."""
+
+    def __init__(self, inner):
+        self.inner, self.armed, self.name = inner, False, inner.name
+
+    def __getattr__(self, op):
+        call = getattr(self.inner, op)
+
+        def checked(*args):
+            if op == 'linear' and self.armed:
+                self.armed = False
+                return operators.NONFINITE
+            return call(*args)
+        return checked
 
 
 @pytest.mark.parametrize('maths', MATHS, ids='-'.join)
-@pytest.mark.parametrize('flag_only', [False, True], ids=['event', 'operator-flag'])
-def test_a_cancelled_extension_publishes_nothing_and_fails_the_session(heads, maths, flag_only):
+def test_extend_to_keeps_the_common_prefix_and_computes_only_the_rest(heads, maths):
+    with session(heads['untied'], maths) as r:
+        with r.extend_to(FIRST):
+            pass
+        trace = Trace()
+        with r.extend_to(FIRST+[12, 2], trace=trace) as out:      # exact extension
+            assert state(out) == fresh(heads['untied'], FIRST+[12, 2], maths)
+        assert {p for _, p in trace.residuals} == {6, 7}
+        trace = Trace()
+        with r.extend_to(DIVERGING, trace=trace) as out:         # diverging prefix
+            assert state(out) == fresh(heads['untied'], DIVERGING, maths)
+        assert {p for _, p in trace.residuals} == {3, 4, 5, 6}
+        assert published(r) == (7, tuple(DIVERGING))
+        trace = Trace()
+        with r.extend_to(DIVERGING[:5], trace=trace) as out:     # a prefix of the published state
+            assert state(out) == fresh(heads['untied'], DIVERGING[:5], maths)
+        assert {p for _, p in trace.residuals} == {4}            # the last token gives the logits
+
+
+@pytest.mark.parametrize('maths', MATHS, ids='-'.join)
+def test_an_explicit_truncation_hides_the_suffix_and_the_next_extension_reuses_the_rest(heads, maths):
+    with session(heads['untied'], maths) as r:
+        with r.prefill(FIRST):
+            pass
+        version = r.version
+        r.truncate(2)
+        assert published(r) == (2, tuple(FIRST[:2])) and r.version == version+1
+        with r.prefill([7, 12]) as out:
+            assert state(out) == fresh(heads['untied'], FIRST[:2]+[7, 12], maths)
+        with pytest.raises(ValueError):
+            r.truncate(5)                                        # beyond the published length
+        with r.decode(4):
+            with pytest.raises(RuntimeError):
+                r.truncate(1)                                    # a result is still open
+
+
+def cancel(signal, flag_only):
+    def action():
+        if flag_only:
+            signal.flag.value = 1        # seen only by the native operators' flag, not the runtime
+        else:
+            signal.set()
+    return action
+
+
+@pytest.mark.parametrize('maths', MATHS, ids='-'.join)
+@pytest.mark.parametrize('scenario', ['cancel-event', 'cancel-operator-flag', 'io-error',
+                                      'computational-error'])
+@pytest.mark.parametrize('diverging', [False, True], ids=['extension', 'divergence'])
+def test_a_failed_extension_leaves_the_last_published_state_and_the_session_goes_on(
+        heads, maths, scenario, diverging):
+    """Cancellation, I/O error and computational error, during an exact extension or after the
+    truncation of a diverging prefix; then the session is reused (ADR 0001, six scenarios).
+    The failure strikes in the second block of the call, after the first has written KV rows past
+    the published length."""
     from concurrent.futures import CancelledError
     from inwime.additive import CancelSignal
-    catalog = qwen2_catalog(SafetensorsSource(heads['untied']))
-    with AdditiveQwen2Runtime(catalog, len(SEQUENCE), block=2, integrity='metadata',
-                              math_backend=expand(maths[0]), ops=ops(maths[1])) as r:
-        with r.prefill(SEQUENCE[:5]) as out:
-            kv = tuple(bytes(v) for pair in out.kv for v in pair)
+    backend = FailingBackend()
+    poisoned = NonfiniteOnce(operators.PythonOps() if maths[1] == 'python'
+                             else operators.NativeOps(OPS_KERNEL))
+    with session(heads['untied'], maths, backend=backend,
+                 ops={op: poisoned for op in operators.NAMES}) as r:
+        with r.prefill(FIRST):
+            pass
+        target = DIVERGING if diverging else FIRST+[12, 2, 9, 4]
+        common = 3 if diverging else 6
         signal = CancelSignal()
-        with pytest.raises(CancelledError):
-            r.prefill(SEQUENCE[5:], cancel_event=signal, trace=CancelAt(signal, 0, 5, flag_only))
-        assert (r.length, r.failed) == (5, True)
-        assert tuple(bytes(memoryview(r.control.buffers['kv'])[(l*2+k)*len(SEQUENCE)*16:][:5*16])
-                     for l in range(3) for k in (0, 1)) == kv   # published rows untouched
-        with pytest.raises(RuntimeError):
-            r.decode(5)
+        action, error = {
+            'cancel-event': (cancel(signal, False), CancelledError),
+            'cancel-operator-flag': (cancel(signal, True), CancelledError),
+            'io-error': (lambda: setattr(backend, 'armed', True), OSError),
+            'computational-error': (lambda: setattr(poisoned, 'armed', True), ArithmeticError),
+        }[scenario]
+        with pytest.raises(error):
+            r.extend_to(target, cancel_event=signal, trace=At(1, common+1, action))
+        # Visible: the last published state, the truncation when the prefix diverged.
+        assert published(r) == (common, tuple(target[:common]))
+        signal.clear()
+        trace = Trace()
+        with r.extend_to(target, trace=trace) as out:
+            assert state(out) == fresh(heads['untied'], target, maths)
+        assert min(p for _, p in trace.residuals) == common      # the published prefix is reused
 
 
 def test_a_cancel_signal_set_before_the_call_stops_it_before_any_read(heads):
@@ -208,3 +335,44 @@ def test_the_served_configuration_gives_the_frozen_last_logits_and_kv(heads, hea
                 assert bytes(out.logits) == step['logits'][start+size-1]
                 assert tuple(bytes(v) for pair in out.kv for v in pair) == step['kv']
             start += size
+
+
+def test_kv_and_activation_growth_are_measured_separately(heads):
+    """Measured with tracemalloc, not read from the plan (ADR 0001, "Memoria e isolamento").
+
+    KV: a session of 64 positions allocates, against one of 8, exactly the KV rows (3 layers x K, V
+    x 16 values x 8 bytes) and the token slot of 56 more positions. Activations: the memory a
+    prefill allocates beyond the session does not grow with the prompt; 60 tokens may cost, against
+    4, only their copy as arguments (far less than one activation row, 80 x 8 bytes, per position)."""
+    import gc
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        def built(capacity):
+            gc.collect()
+            before = tracemalloc.get_traced_memory()[0]
+            r = plan(heads['untied'], capacity, 4)
+            return r, tracemalloc.get_traced_memory()[0]-before
+
+        built(8)[0].close()                                  # warm-up: caches, interned names
+        small, small_bytes = built(8)
+        large, large_bytes = built(64)
+        small.close()
+        assert abs((large_bytes-small_bytes) - 56*(3*2*16*8+8)) < 1024
+
+        def prefill_growth(tokens):
+            large.truncate(0)
+            gc.collect()
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            with large.prefill(tokens):
+                pass
+            return tracemalloc.get_traced_memory()[1]-before
+
+        prefill_growth([3, 4])                               # warm-up
+        short = prefill_growth([2+i % 35 for i in range(4)])
+        long = prefill_growth([2+i % 35 for i in range(60)])
+        assert long-short < 56*64, (short, long)
+        large.close()
+    finally:
+        tracemalloc.stop()
