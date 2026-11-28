@@ -22,6 +22,7 @@ class CertificationTarget:
     revision: str
     role: str
     status: str          # 'pending' until the certification gates of the release pass
+    context_limit: int   # configurable upper limit of the context capacity, in tokens (ADR 0001)
 
 
 VERIFIED = (
@@ -39,9 +40,9 @@ VERIFIED = (
 
 CERTIFICATION_TARGETS = (
     CertificationTarget('Qwen/Qwen2.5-0.5B-Instruct', '7ae557604adf67be50417f59c2c2f167def9a775',
-                        'conversational integration with DeepSeek Harness', 'pending'),
+                        'conversational integration with DeepSeek Harness', 'pending', 16384),
     CertificationTarget('Qwen/Qwen2.5-7B-Instruct', 'a09a35458c702b33eeacc393d103063234e8bc28',
-                        'out-of-core certification through the API', 'pending'),
+                        'out-of-core certification through the API', 'pending', 8192),
 )
 
 
