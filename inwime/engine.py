@@ -2,10 +2,10 @@
 
 One `Coordinatore` per process. It owns the active model, its tokenizer, the verified identity
 of its files and the only worker thread that computes; the HTTP layer never touches the
-runtime. Under it, each request gets its own session of the Percorso additivo (`additive.py`,
-#41): block prefill and the operators of `ops.py`, bit-identical to the Percorso congelato on the
-certified configurations, over the frozen Qwen2 catalog for an untied head or the additive one of
-`qwen2_tied` for a tied head. `INWIME_COMPUTE_PATH=frozen` rolls the Motore back to the previous
+runtime. Under it, each request runs on a session of the Percorso additivo (`additive.py`,
+#41), its own or the one of the prefix cache's slot: block prefill and the operators of
+`ops.py`, bit-identical to the Percorso congelato on the certified configurations, over the
+frozen Qwen2 catalog for an untied head or the additive one of `qwen2_tied` for a tied head. `INWIME_COMPUTE_PATH=frozen` rolls the Motore back to the previous
 path (ADR 0001): the frozen `Qwen2Runtime` session, one position at a time, unchanged.
 Its `core.Coordinator` is the Gestore delle regioni: memory reservations, leases and weight I/O
 stay there. Each operator is native only if it passed the gate of `gate.py` when the model was
@@ -27,15 +27,24 @@ plan, on the active Percorso computazionale, fits the application memory left, m
 never above the Checkpoint's context or its upper limit (`--max-context`, else the certified
 default). A request needing more positions gets HTTP 400 `context_length_exceeded` before it is
 queued.
+
+The prefix KV cache (#47) has a single slot: on the Percorso additivo, unless disabled, the
+session is opened once at the planned capacity and kept between requests (`prefix_cache.py`).
+A request reuses the published positions that match its tokens exactly, and only under the same
+compatibility key: Checkpoint and its verified files, tokenizer, rendering of the prompt,
+configuration, Percorso computazionale and operators, KV parameters and the Contesto autorizzato
+of the request's API key. The Percorso congelato never reuses (ADR 0001, fallback).
 """
 import collections
+import contextlib
 from concurrent.futures import CancelledError, Future
+import hashlib
 import os
 import secrets
 import threading
 from pathlib import Path
 
-from inwime_runtime.core import CheckpointError, Coordinator
+from inwime_runtime.core import CheckpointError, Coordinator, signature
 from inwime_runtime.llama import llama_plan, read_config
 from inwime_runtime.math_cpu import NativeMath, ScalarMath
 from inwime_runtime.qwen2 import Qwen2Runtime
@@ -44,6 +53,7 @@ from inwime_runtime.tokenizer import LlamaTokenizer
 
 from . import capacity, catalog, chat, gate, kernel, probe, snapshot
 from .additive import AdditiveQwen2Runtime, CancelSignal, session_plan
+from .prefix_cache import PrefixSlot
 from .qwen2_tied import qwen2_catalog
 from .generation import Sampling, TextStream
 
@@ -115,12 +125,13 @@ class Coordinatore:
     _guard = threading.Lock()
 
     def __init__(self, model_id, directory, manifest=None, queue_size=DEFAULT_QUEUE_SIZE, *,
-                 max_context=None, reserve_bytes=capacity.DEFAULT_RESERVE_BYTES):
+                 max_context=None, reserve_bytes=capacity.DEFAULT_RESERVE_BYTES, prefix_cache=True):
         """`manifest`: the install manifest of a Checkpoint in the Hugging Face cache; None for an
         imported directory in the frozen loader's format. `queue_size`: requests that may wait
         behind the one in progress. `max_context`: upper limit of the context capacity (None: the
         certified default of the Checkpoint, else its context). `reserve_bytes`: application
-        memory the capacity plan leaves to transient allocations."""
+        memory the capacity plan leaves to transient allocations. `prefix_cache`: False disables the
+        reuse of the prefix KV between requests."""
         with Coordinatore._guard:
             if Coordinatore._instance is not None:
                 raise RuntimeError('a Coordinatore already exists in this process')
@@ -128,7 +139,8 @@ class Coordinatore:
         self.model_id, self.directory, self.manifest = model_id, Path(directory), manifest
         self.queue_size = queue_size
         self.max_context, self.reserve_bytes = max_context, reserve_bytes
-        self.catalog = None
+        self.prefix_cache = prefix_cache
+        self.catalog = self.slot = None
         self._queue_lock = threading.Condition()
         self._waiting = collections.deque()
         self._running = None
@@ -153,7 +165,7 @@ class Coordinatore:
                 while not self._waiting and not self._closing:
                     self._queue_lock.wait()
                 if not self._waiting:
-                    return
+                    break
                 job = self._running = self._waiting.popleft()
             try:
                 if job.future.set_running_or_notify_cancel():
@@ -165,6 +177,8 @@ class Coordinatore:
                 with self._queue_lock:
                     self._running = None
                     self._queue_lock.notify_all()
+        if self.slot is not None:
+            self.slot.release()             # on the worker, which owns the session
 
     def _refuse(self, limit):
         """EngineError 503 when the Coordinatore is closing; with `limit`, 429 when the job in
@@ -252,6 +266,7 @@ class Coordinatore:
         self.math = math_backend()
         self.ops, self.operators = gate.evaluate()
         self.tied = config.get('tie_word_embeddings') is True
+        self.reuses = bool(self.prefix_cache) and self.path == 'additive'
         try:
             if self.manifest is not None:
                 self.catalog = qwen2_catalog(snapshot.snapshot_source(self.manifest))
@@ -281,16 +296,52 @@ class Coordinatore:
                 lambda tokens: self._plan(adapter, tokens), context=adapter.spec.context,
                 upper_limit=self.max_context if self.max_context is not None
                 else capacity.certified_upper_limit(*self._identity()), memory=probe.memory(),
-                reserve_bytes=self.reserve_bytes)
+                reserve_bytes=self.reserve_bytes, prefix_slot=self.reuses)
         except capacity.CapacityError as error:
             raise NotServable('capacity plan: %s' % error) from error
         self.context = self.capacity_plan.capacity
+        if self.reuses:
+            self.compatibility = self._compatibility(adapter)
+            self.slot = PrefixSlot(lambda: self._session(self.context, 'metadata'))
 
     def _identity(self):
         """(repository, Revisione) of an installed Checkpoint; (None, None) for an imported one."""
         if self.manifest is None:
             return None, None
         return self.manifest.get('repo_id'), self.manifest.get('revision')
+
+    def _compatibility(self, adapter):
+        """What the KV of a token sequence depends on, besides the tokens and the Contesto
+        autorizzato: a slot filled under another value is never reused."""
+        def digest(*names):
+            h = hashlib.sha256()
+            for name in names:
+                path = self.directory/name
+                h.update(name.encode()+b'\0')
+                h.update(path.read_bytes() if path.is_file() else b'(absent)')
+                h.update(b'\0')
+            return h.hexdigest()
+        return (('checkpoint', self.model_id, self._identity(), tuple(sorted(
+                    (name, size, expected) for name, (size, expected) in adapter.files.items())),
+                 tuple(sorted(self.verified.items()))),
+                ('tokenizer', digest('tokenizer.json', 'tokenizer_config.json', 'vocab.json', 'merges.txt',
+                                     'special_tokens_map.json', 'added_tokens.json')),
+                ('configuration', digest('config.json'), adapter.spec),
+                ('path', self.path, self.math.name, tuple(sorted((n, o.name) for n, o in self.ops.items())),
+                 TILE_ELEMENTS, READ_ELEMENTS),
+                ('kv', self._plan(adapter, self.context).arrays['kv']))     # arena, element count, type
+
+    def _unchanged(self, runtime):
+        """The open files of a session are still those verified at start-up, and so are their paths."""
+        for name, fd in runtime.control.fds.items():
+            try:
+                now = os.stat(runtime.catalog.directory/name, follow_symlinks=False)
+            except OSError:
+                return False
+            path = (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns)
+            if not signature(fd) == path == self.verified.get(name):
+                return False
+        return set(runtime.control.fds) == set(self.verified)
 
     def _plan(self, adapter, tokens):
         """The memory plan of a session of `tokens` positions on the active Percorso computazionale."""
@@ -323,15 +374,17 @@ class Coordinatore:
     def _sampling(self, client):
         return Sampling(client, self.generation_config, secrets.randbits(63))
 
-    def prepare_completion(self, prompt, max_tokens, client):
-        """`client`: the sampling parameters the request sets (generation.client_parameters)."""
+    def prepare_completion(self, prompt, max_tokens, client, context=None):
+        """`client`: the sampling parameters the request sets (generation.client_parameters).
+        `context`: the Contesto autorizzato of the request; None never uses the prefix cache."""
         ids = self.tokenizer.encode(prompt)
         if not ids:
             raise EngineError(400, 'the prompt has no tokens', param='prompt')
         self._check_context(len(ids), max_tokens, 'prompt')
-        return Prepared(ids, max_tokens, self.tokenizer.decode, self._sampling(client))
+        return Prepared(ids, max_tokens, self.tokenizer.decode, self._sampling(client), context,
+                        'tokenizer')
 
-    def prepare_chat(self, messages, tools, max_tokens, client):
+    def prepare_chat(self, messages, tools, max_tokens, client, context=None):
         """`max_tokens` None: DEFAULT_CHAT_MAX_TOKENS, or the rest of the context if smaller."""
         if self.chat is None:
             raise EngineError(400, 'the active model %s cannot chat: %s; /v1/completions remains available'
@@ -346,7 +399,9 @@ class Coordinatore:
         if max_tokens is None:
             max_tokens = max(1, min(DEFAULT_CHAT_MAX_TOKENS, self.context-len(ids)))
         self._check_context(len(ids), max_tokens, 'messages')
-        return Prepared(ids, max_tokens, self.chat.decode, self._sampling(client))
+        return Prepared(ids, max_tokens, self.chat.decode, self._sampling(client), context,
+                        ('chat template', hashlib.sha256(
+                            str(self.chat.tokenizer.chat_template).encode()).hexdigest()))
 
     def generate(self, prepared, emit=None):
         """Queue a prepared request for the worker; returns its `Job`, whose `future` gives the
@@ -362,7 +417,8 @@ class Coordinatore:
 
         `cancel_event` goes to every runtime call, which checks it before each layer and each weight
         read and rolls back its candidate KV when it raises: a cancelled request publishes nothing
-        and its session is closed before the worker takes the next job."""
+        and its session is closed, or back in the prefix slot with its last published state, before
+        the worker takes the next job."""
         try:
             return self._compute(prepared, emit, cancel_event)
         except CancelledError as error:
@@ -375,20 +431,36 @@ class Coordinatore:
         changed = EngineError(500, 'the Checkpoint files changed after their verification at start-up; '
                               'restart the server to verify them again', type='server_error',
                               code='checkpoint_changed')
+        reuse = self.slot is not None and prepared.context is not None
+        if self.slot is not None and not reuse:
+            # A request without a Contesto autorizzato never reuses; its own session must not sit
+            # beside the slot's, which the capacity plan does not allow.
+            self.slot.release()
         try:
-            session = self._session(len(ids)+max_tokens-1, 'metadata')
+            if reuse:
+                runtime, owned = self.slot.acquire(), contextlib.nullcontext()
+            else:
+                runtime = owned = self._session(len(ids)+max_tokens-1, 'metadata')
         except CheckpointError as error:
             # Admitted at start-up, so any rejection now means its files changed since then.
             raise changed from error
         text = TextStream(prepared.decode, sampling.stop)
         emit = emit or (lambda delta: None)
         generated = []
-        with session as runtime:
-            if runtime.control.stamps != self.verified:
+        with owned:
+            if not self._unchanged(runtime):
                 # Same device, inode, size and times as the files hashed at start-up, or no inference.
+                if reuse:
+                    self.slot.release()
                 raise changed
             vocab = runtime.spec.vocab
-            with runtime.prefill(ids, cancel_event=cancel_event) as result:
+            if reuse:
+                key = (self.compatibility, prepared.rendering, prepared.context)
+                first = self.slot.extend_to(key, ids, cancel_event=cancel_event)
+            else:
+                first = runtime.prefill(ids, cancel_event=cancel_event)
+            reused = self.slot.reused if reuse else 0
+            with first as result:
                 # The last position's logits: the only ones of the additive path, the last row of the frozen one.
                 logits = result.logits
                 chosen = sampling.choose(logits[len(logits)-vocab:], ids)
@@ -411,7 +483,8 @@ class Coordinatore:
                 'prompt_tokens': len(ids), 'completion_tokens': len(generated),
                 'diagnostics': {'prompt_token_ids': ids, 'completion_token_ids': generated,
                                 'sampling': sampling.describe(),
-                                'computation': self._computation(runtime)}}
+                                'computation': self._computation(runtime),
+                                'prefix_cache': {'enabled': reuse, 'reused_tokens': reused}}}
 
     def _computation(self, runtime):
         out = {'path': PATHS[self.path], 'kernel': self.math.name,
@@ -449,5 +522,7 @@ class Job:
 class Prepared:
     """A request ready for the worker: prompt ids, token limit, decoder of its text, sampling."""
 
-    def __init__(self, ids, max_tokens, decode, sampling):
+    def __init__(self, ids, max_tokens, decode, sampling, context=None, rendering=None):
+        """`context`: the Contesto autorizzato; `rendering`: how the prompt became its ids."""
         self.ids, self.max_tokens, self.decode, self.sampling = ids, max_tokens, decode, sampling
+        self.context, self.rendering = context, rendering

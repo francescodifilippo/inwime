@@ -1,0 +1,128 @@
+{
+ "part": "slot",
+ "load": {
+  "seconds": 45.2610997450538,
+  "kernel": "c-fp64-ordered",
+  "operators": {
+   "path": "build/libinwime_ops.so",
+   "native": true,
+   "status": "ok",
+   "detail": "every operator bit-identical to its Python reference",
+   "operators": {
+    "linear": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 4 cases"
+    },
+    "rms_denominators": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 6 cases"
+    },
+    "rms_scale": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 1 cases"
+    },
+    "add": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 1 cases"
+    },
+    "rope": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 5 cases"
+    },
+    "attention": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 5 cases"
+    },
+    "silu_mul": {
+     "implementation": "c-fp64-ordered-ops",
+     "passed": true,
+     "detail": "bit-identical to the Python reference on 1 cases"
+    }
+   }
+  }
+ },
+ "capacity": 512,
+ "block": 32,
+ "slot_retained_plan_bytes": 33787275,
+ "slot_rss_growth_bytes": 30208000,
+ "calls": [
+  {
+   "case": "first turn, empty slot",
+   "context": "A",
+   "tokens": 96,
+   "reused": 0,
+   "expected_reused": 0,
+   "seconds": 54.65738156205043,
+   "identical": true
+  },
+  {
+   "case": "next turn, exact extension",
+   "context": "A",
+   "tokens": 136,
+   "reused": 96,
+   "expected_reused": 96,
+   "seconds": 16.178226531948894,
+   "identical": true
+  },
+  {
+   "case": "divergent turn",
+   "context": "A",
+   "tokens": 100,
+   "reused": 60,
+   "expected_reused": 60,
+   "seconds": 14.915741508128121,
+   "identical": true
+  },
+  {
+   "case": "same tokens, another Contesto autorizzato",
+   "context": "B",
+   "tokens": 100,
+   "reused": 0,
+   "expected_reused": 0,
+   "seconds": 32.57526444387622,
+   "identical": true
+  },
+  {
+   "case": "first key again, after the eviction",
+   "context": "A",
+   "tokens": 100,
+   "reused": 0,
+   "expected_reused": 0,
+   "seconds": 20.47422414412722,
+   "identical": true
+  },
+  {
+   "case": "first key, same tokens again",
+   "context": "A",
+   "tokens": 100,
+   "reused": 99,
+   "expected_reused": 99,
+   "seconds": 1.1744012720882893,
+   "identical": true
+  }
+ ],
+ "slot_weight_read_bytes": 13087013120,
+ "device_bytes_whole_part": 20963733504,
+ "verdict": "PASS",
+ "host": {
+  "python": "3.14.4",
+  "machine": "x86_64",
+  "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+  "cpus": 20,
+  "load_average_before": [
+   15.8671875,
+   29.14794921875,
+   21.6845703125
+  ],
+  "threads": "1 (single-threaded kernels)",
+  "temperature_and_power": "NOT MEASURED"
+ },
+ "rss_peak_kib": 239768,
+ "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775"
+}

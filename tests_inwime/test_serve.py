@@ -70,6 +70,41 @@ def test_api_key_is_generated_once_private_and_never_printed(run, home, active):
     assert key not in second.stop()
 
 
+SECOND_KEY = 'inwime-' + 'k'*43            # a second Contesto autorizzato, added by the user
+
+
+def add_key_line(run, home, line):
+    """Let a first start generate the key file, then append a line to it; returns the first key."""
+    Server(run, home).stop()
+    key_file = home/'.local/share/inwime/server/api-key'
+    first = key_file.read_text().strip()
+    with key_file.open('a') as f:
+        f.write(line)
+    return first
+
+
+def test_every_line_of_the_key_file_is_a_key_of_its_own(run, home, active):
+    first = add_key_line(run, home, '\n%s\n' % SECOND_KEY)       # blank lines are ignored
+    s = Server(run, home)
+    try:
+        for key in (first, SECOND_KEY):
+            assert s.request('GET', '/v1/models', key=key)[0] == 200
+        assert s.request('GET', '/v1/models', key=first+SECOND_KEY)[0] == 401
+        assert s.request('GET', '/v1/models', key='inwime-'+'x'*43)[0] == 401
+    finally:
+        output = s.stop()
+    assert first not in output and SECOND_KEY not in output
+    assert '2 API keys' in output
+
+
+def test_serve_refuses_a_key_file_with_an_invalid_line(run, home, active):
+    first = add_key_line(run, home, 'too-short\n')
+    refused = serve_command(run, home)
+    assert refused.returncode != 0 and 'listening' not in refused.stdout
+    assert 'line 2' in refused.stderr and 'Traceback' not in refused.stderr
+    assert first not in refused.stdout+refused.stderr and 'too-short' not in refused.stderr
+
+
 def test_requests_without_the_right_key_are_rejected_with_401(server):
     for kwargs in ({'auth': False}, {'key': 'wrong-key'}):
         status, body = server.request('GET', '/v1/models', **kwargs)
@@ -529,3 +564,75 @@ def test_the_rollback_switch_serves_the_same_tokens_through_the_percorso_congela
     tokens, computation = additive_completion(run, home, active, {'INWIME_COMPUTE_PATH': 'frozen'})
     assert tokens == [21, 32, 28, 14, 24]
     assert computation['path'] == 'percorso congelato' and 'operators' not in computation
+
+
+# -- prefix KV cache (#47) --------------------------------------------------------------------
+#
+# After a request of 3 tokens the slot holds its prompt and the first 2 generated tokens (the last
+# one is never fed back). 't3 t5 t7 t11' gives 21 32 28 (the frozen literal above), so the next
+# turn keeps its 4 prompt tokens and the divergent one keeps 't3 t5'.
+
+TURNS = [('t3 t5 t7 t11', 0), ('t3 t5 t7 t11 t2 t33', 4), ('t3 t5 t9', 2)]
+
+
+def turn(server, checkpoint, prompt, key=None):
+    """One request of 3 tokens: checks they are the frozen greedy ones, returns `prefix_cache`."""
+    status, body = server.request('POST', '/v1/completions', {
+        'model': str(checkpoint), 'prompt': prompt, 'max_tokens': 3, 'inwime_diagnostics': True}, key=key)
+    assert status == 200, body
+    reference, _ = tinyqwen.frozen_greedy(checkpoint, prompt, 3)
+    assert body['inwime']['completion_token_ids'] == reference['generated_ids'][:3]
+    return body['inwime']['prefix_cache']
+
+
+def test_the_turns_of_one_key_reuse_their_exact_prefix_with_the_frozen_tokens(server, active, checkpoint):
+    for prompt, reused in TURNS:
+        assert turn(server, checkpoint, prompt) == {'enabled': True, 'reused_tokens': reused}
+
+
+def test_another_key_never_reuses_what_one_key_left(run, home, active, checkpoint):
+    first_key = add_key_line(run, home, SECOND_KEY+'\n')
+    s = Server(run, home)
+    try:
+        prompt = TURNS[0][0]
+        assert turn(s, checkpoint, prompt, key=first_key)['reused_tokens'] == 0
+        assert turn(s, checkpoint, prompt, key=SECOND_KEY)['reused_tokens'] == 0
+        assert turn(s, checkpoint, prompt, key=first_key)['reused_tokens'] == 0    # evicted by the second
+        assert turn(s, checkpoint, prompt, key=first_key)['reused_tokens'] == 3
+    finally:
+        s.stop()
+
+
+@pytest.mark.parametrize('args, env', [(('--no-prefix-cache',), {}), ((), {'INWIME_COMPUTE_PATH': 'frozen'})])
+def test_reuse_can_be_disabled_and_the_frozen_path_never_reuses(run, home, active, checkpoint, args, env):
+    s = Server(run, home, args, env=env)
+    try:
+        assert 'prefix cache: off' in ''.join(s.banner)
+        for prompt, _ in TURNS[:2]:
+            assert turn(s, checkpoint, prompt) == {'enabled': False, 'reused_tokens': 0}
+    finally:
+        s.stop()
+
+
+def test_the_banner_reports_the_memory_the_slot_retains(run, home, active, checkpoint):
+    import re
+    s = Server(run, home)
+    try:
+        found = re.search(r'prefix cache: 1 slot, retains (\d+) bytes', ''.join(s.banner))
+        assert found, s.banner
+        capacity, _ = capacity_of(s)
+        assert int(found.group(1)) == session_bytes(checkpoint, capacity, 'additive')
+    finally:
+        s.stop()
+
+
+def test_a_file_changed_under_the_retained_slot_gets_500_until_restart(server, active, checkpoint):
+    assert turn(server, checkpoint, TURNS[0][0])['reused_tokens'] == 0
+    shard = next(checkpoint.glob('model-00001-*.safetensors'))
+    st = shard.stat()
+    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns+10**9))   # same bytes, new identity
+    for _ in range(2):
+        status, body = server.request('POST', '/v1/completions', {'model': active, 'prompt': TURNS[0][0],
+                                                                 'max_tokens': 2})
+        assert status == 500
+        assert_openai_error(body, 'checkpoint_changed')

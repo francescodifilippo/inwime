@@ -4,7 +4,8 @@ Run as `python -m pacer serve ...` with INWIME_PACER_DIR set. The tiny fixture c
 request in milliseconds; to observe a request while it waits or computes, this wrapper holds
 the runtime at its own cancellation checks and logs what the worker does. The product code is
 unchanged: only the runtimes (the frozen and the additive one, which share the Gestore delle
-regioni and its `check_cancelled`) and the public `Coordinatore.generate` are wrapped.
+regioni and its `check_cancelled`), the public `Coordinatore.generate` and the worker's job
+`Coordinatore._generate` are wrapped.
 
 Gate files in INWIME_PACER_DIR, checked at every `check_cancelled` of the runtime:
 - `hold-prefill`, `hold-decode`: the worker waits there while the file exists, unless the
@@ -16,11 +17,14 @@ Gate files in INWIME_PACER_DIR, checked at every `check_cancelled` of the runtim
 `events`, one line each, in order:
 - `prepared`: `Coordinatore.prepare_completion` or `prepare_chat` tokenized a request;
 - `admitted <prompt ids>` / `refused <prompt ids>`: `Coordinatore.generate` accepted or refused;
-- `prefill <prompt ids>` / `decode <token>`: the worker starts a runtime call;
+- `prefill <ids>` / `decode <token>`: the worker starts a runtime call: the prompt ids it
+  computes (with the prefix cache, only those past the reused prefix), or a generated token;
 - `held prefill|decode`: the worker reached a gate (once per runtime call);
 - `cancel seen prefill|decode`: the cancellation event was set while the worker waited at a gate;
 - `cancelled prefill|decode`: the runtime raised CancelledError;
 - `failed prefill|decode`: the runtime raised another exception;
+- `unwound length=<published KV length>`: the worker is done with a job; the length is that of
+  the session it last called (closed, or kept in the prefix slot);
 - `closed length=<published KV length>`: a runtime session was closed.
 """
 from concurrent.futures import CancelledError
@@ -49,8 +53,9 @@ def ids(tokens):
 
 def paced_prefill(original):
     def prefill(self, tokens, **kwargs):
-        kind = 'decode' if self.length else 'prefill'
+        kind = 'decode' if getattr(_state, 'decoding', False) else 'prefill'
         _state.phase, _state.held, _state.seen = kind, False, False
+        _state.runtime = self
         record('%s %s' % (kind, ids(tokens)))
         try:
             return original(self, tokens, **kwargs)
@@ -63,6 +68,27 @@ def paced_prefill(original):
         finally:
             _state.phase = None
     return prefill
+
+
+def decoding(original):
+    def decode(self, *args, **kwargs):
+        _state.decoding = True
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            _state.decoding = False
+    return decode
+
+
+def unwound(original):
+    def job(self, *args, **kwargs):
+        _state.runtime = None
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            runtime = _state.runtime
+            record('unwound length=%s' % ('none' if runtime is None else runtime.length))
+    return job
 
 
 _check_cancelled = core.Coordinator.check_cancelled
@@ -123,6 +149,9 @@ core.Coordinator.check_cancelled = check_cancelled
 decoder.CPURuntime.close = recorded_close(decoder.CPURuntime.close)
 additive.AdditiveQwen2Runtime.close = recorded_close(additive.AdditiveQwen2Runtime.close)
 engine.Coordinatore.generate = generate
+engine.Coordinatore._generate = unwound(engine.Coordinatore._generate)
+decoder.CPURuntime.decode = decoding(decoder.CPURuntime.decode)
+additive.AdditiveQwen2Runtime.decode = decoding(additive.AdditiveQwen2Runtime.decode)
 
 if __name__ == '__main__':
     from inwime.cli import main

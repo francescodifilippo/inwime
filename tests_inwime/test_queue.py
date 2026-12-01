@@ -3,8 +3,10 @@
 The server runs the real Motore on the M10 fixture in a guarded subprocess, wrapped by
 pacer.py: gate files hold the Percorso congelato at its own cancellation checks, in the prefill
 or in the decode, and an event log tells what the worker did (runtime calls, CancelledError
-raised by the runtime, sessions closed with their published KV length). Expected texts are the
-frozen greedy continuations already pinned by test_serve.py.
+raised by the runtime, the published KV length when the worker is done with a job, sessions
+closed). The server keeps its prefix cache on: a job's session stays in the slot with its last
+published state. Expected texts are the frozen greedy continuations already pinned by
+test_serve.py.
 """
 from concurrent.futures import ThreadPoolExecutor
 import http.client
@@ -209,11 +211,11 @@ def test_a_disconnection_during_the_computation_stops_it_in_the_runtime(paced, p
     gone = send(server, body(server, 't3 t5 t7 t11', 8, stream=stream))
     pacer.wait_for('held '+phase)
     gone.close()
-    events = pacer.wait(lambda events: events[-1:] and events[-1].startswith('closed '))
-    # The runtime itself raised CancelledError at its check; the session closed with the KV
-    # published before the interrupted call (none for the prefill, the 4 prompt tokens in the
-    # first decode): the candidate state of that call was never published.
-    assert events[-2:] == ['cancelled '+phase, 'closed length=%d' % published]
+    events = pacer.wait(lambda events: events[-1:] and events[-1].startswith('unwound '))
+    # The runtime itself raised CancelledError at its check; the worker was done with the job with
+    # the KV published before the interrupted call (none for the prefill, the 4 prompt tokens in
+    # the first decode): the candidate state of that call was never published.
+    assert events[-2:] == ['cancelled '+phase, 'unwound length=%d' % published]
     assert sum(e.startswith('decode ') for e in events) == (phase == 'decode')
     pacer.gate('hold-'+phase, closed=False)
     assert text(post(server, body(server, *SHORT[:2]))) == SHORT[2]
@@ -229,7 +231,7 @@ def test_a_cancelled_request_keeps_its_slot_until_the_worker_has_unwound_it(pace
     status, _, refused = post(server, body(server, *SHORT[:2]))
     assert status == 429, refused            # still computing: nothing released yet
     pacer.gate('stall-decode', closed=False)
-    pacer.wait(lambda events: events[-1:] == ['closed length=4'])
+    pacer.wait(lambda events: events[-1:] == ['unwound length=4'])
     assert text(post(server, body(server, *SHORT[:2]))) == SHORT[2]
 
 
@@ -251,10 +253,13 @@ def test_an_identical_retry_after_a_client_timeout_never_computes_beside_the_aba
         pacer.gate('stall-decode', closed=False)
         retried = text(retry.result())
     events = pacer.events()
-    closed = events.index('closed length=4')
+    closed = events.index('unwound length=4')
     assert events[closed-1] == 'cancelled decode'
     [first, second] = [i for i, e in enumerate(events) if e.startswith('prefill ')]
     assert first < closed < second            # one computation at a time, the abandoned one stopped
+    # Same key: the retry reuses the 4 prompt positions the abandoned request published, except the
+    # last one, whose logits it computes.
+    assert (events[first], events[second]) == ('prefill 3 5 7 11', 'prefill 11')
     reference, tokenizer = tinyqwen.frozen_greedy(Path(active), 't3 t5 t7 t11', 8)
     ids = reference['generated_ids']
     assert retried == tokenizer.decode(ids[:-1] if reference['stopped_on_eos'] else ids)
@@ -288,7 +293,7 @@ def test_max_request_seconds_ends_requests_waiting_in_the_queue_and_in_progress(
     assert events[-1] == '[DONE]'
     assert_openai_error(events[-2], 'request_timeout')
     pacer.gate('stall-prefill', closed=False)
-    pacer.wait(lambda events: events[-2:] == ['cancelled prefill', 'closed length=0'])
+    pacer.wait(lambda events: events[-2:] == ['cancelled prefill', 'unwound length=0'])
     assert sum(e.startswith('prefill ') for e in pacer.events()) == 1   # the queued ones never ran
     assert text(post(server, body(server, *SHORT[:2]))) == SHORT[2]
 
@@ -333,7 +338,7 @@ def test_a_runtime_error_publishes_no_candidate_state_and_frees_the_worker(paced
     status, _, error = post(server, body(server, *LONG[:2]))
     assert status == 500
     assert_openai_error(error, 'inference_failed')
-    assert pacer.events()[-2:] == ['failed '+phase, 'closed length=%d' % published]
+    assert pacer.events()[-2:] == ['failed '+phase, 'unwound length=%d' % published]
     pacer.gate('fail-'+phase, closed=False)
     assert text(post(server, body(server, *SHORT[:2]))) == SHORT[2]
 
@@ -365,7 +370,8 @@ def test_a_shutdown_refuses_the_queue_at_once_and_lets_the_inference_in_progress
     exits(server)
     events = pacer.events()
     assert sum(e.startswith('prefill ') for e in events) == 1      # the queued request never ran
-    assert events[-1] == 'closed length=5'
+    # The slot keeps the session until the worker stops, which releases it.
+    assert events[-2:] == ['unwound length=5', 'closed length=5']
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -393,4 +399,4 @@ def test_a_shutdown_cancels_the_inference_in_progress_when_its_grace_passes(pace
     assert exits(server) == 130
     assert 0.5 <= time.monotonic()-started < 10
     # Stopped by the runtime at its own check, with no candidate KV published.
-    assert pacer.events()[-2:] == ['cancelled decode', 'closed length=4']
+    assert pacer.events()[-3:] == ['cancelled decode', 'unwound length=4', 'closed length=4']

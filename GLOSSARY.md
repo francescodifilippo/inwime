@@ -58,6 +58,13 @@ _Avoid_: catalogo (che è il Hub), cache (che è quella di Hugging Face)
 Il dominio di autorizzazione identificato da una API key del server, entro cui è ammesso il riuso del prefisso KV; non identifica una singola conversazione.
 _Avoid_: sessione, conversazione, utente
 
+**Cache del prefisso**:
+La cache della KV tra richieste, con un solo slot: una sessione del Percorso additivo alla capacità pianificata, riusata solo sotto la stessa Chiave di compatibilità e solo per i token che coincidono esattamente con il prefisso pubblicato.
+_Avoid_: cache della conversazione, sessione utente
+
+**Chiave di compatibilità**:
+Ciò da cui dipende la KV di una sequenza di token oltre ai token stessi: Checkpoint e Revisione con i file verificati, tokenizer, rendering del prompt, configurazione, Percorso computazionale, parametri della KV e Contesto autorizzato. Uno slot riempito sotto un'altra chiave non viene mai riusato.
+
 **Quantizzazione silenziosa**:
 Qualunque conversione dei pesi originali verso una rappresentazione diversa non richiesta esplicitamente dall'utente; vietata.
 

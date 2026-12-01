@@ -1,9 +1,10 @@
 """`inwime serve`: an OpenAI-compatible HTTP API over the Motore, on loopback by default.
 
-Every request needs the bearer API key. The key is generated with `secrets` at the first
+Every request needs a bearer API key. The first key is generated with `secrets` at the first
 start, stored in `<INWIME_HOME>/server/api-key` with mode 0600, and never printed or logged;
-the server refuses to start if that file is readable or writable by anyone else. Access logs
-are off.
+the server refuses to start if that file is readable or writable by anyone else. Each line of
+the file is a key of its own, and each key is a Contesto autorizzato: the domain within which
+the prefix KV cache may be reused (#47). Access logs are off.
 
 Endpoints: `GET /v1/models`, `POST /v1/completions` and `POST /v1/chat/completions`, whole or
 streamed as SSE. A request is validated and prepared (tokenized, or rendered with the chat
@@ -19,6 +20,7 @@ At SIGINT or SIGTERM the server stops listening and answers the waiting requests
 then it is cancelled, and the process exits once the worker has unwound it.
 """
 import asyncio
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -46,6 +48,7 @@ DEFAULT_MAX_TOKENS = 16           # OpenAI's documented default for /v1/completi
 DEFAULT_KEEPALIVE_SECONDS = 15.0  # SSE comment interval while no model output is ready
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0   # an inference in progress may finish within it at a stop
 KEY_BYTES = 32
+MAX_KEY_FILE_BYTES = 65536
 
 
 class ServeError(Exception):
@@ -87,8 +90,9 @@ def create_key(path):
         tmp.unlink(missing_ok=True)
 
 
-def api_key(path=None):
-    """The server key: read from a private file, or generated into one at the first start."""
+def api_keys(path=None):
+    """The server keys, one per non-blank line of a private file; the file and its first key are
+    generated at the first start."""
     path = key_path() if path is None else path
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -106,11 +110,29 @@ def api_key(path=None):
             raise ServeError(1, 'the API key file %s is accessible to other users (mode %o): '
                              'run `chmod 600` on it, or delete it to generate a new key'
                              % (path, stat.S_IMODE(st.st_mode)))
-        key = f.read(4096).strip()
-    if len(key) < KEY_BYTES:
+        try:
+            text = f.read(MAX_KEY_FILE_BYTES+1)
+        except UnicodeDecodeError:
+            text = None
+    if text is None or len(text) > MAX_KEY_FILE_BYTES:
+        raise ServeError(1, 'the API key file %s is not a text file of at most %d bytes'
+                         % (path, MAX_KEY_FILE_BYTES))
+    keys = []
+    for number, line in enumerate(text.splitlines(), 1):
+        key = line.strip()
+        if not key:
+            continue
+        if len(key) < KEY_BYTES or not all('!' <= c <= '~' for c in key):
+            # The line itself is never shown: it may be a key with a typo.
+            raise ServeError(1, 'line %d of the API key file %s does not hold a valid key (at least %d '
+                             'printable ASCII characters, no spaces): fix or remove it'
+                             % (number, path, KEY_BYTES))
+        if key not in keys:
+            keys.append(key)
+    if not keys:
         raise ServeError(1, 'the API key file %s does not hold a valid key: delete it to generate a new one'
                          % path)
-    return key
+    return tuple(keys)
 
 
 # -- OpenAI-style errors -----------------------------------------------------------------------
@@ -244,17 +266,29 @@ def timed_out(limit):
                        type='server_error', code='request_timeout')
 
 
-def build_app(coordinatore, key, keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, max_request_seconds=None):
-    """`max_request_seconds`: None for no time limit; else each request, from its arrival, is
-    cancelled when the limit passes, whether it still waits in the queue or is computing."""
-    expected = ('Bearer '+key).encode()
+def authorized_context(key):
+    """The Contesto autorizzato of a key, as the Motore sees it: a digest, never the key itself."""
+    return 'sha256:'+hashlib.sha256(key.encode()).hexdigest()
+
+
+def build_app(coordinatore, keys, keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, max_request_seconds=None):
+    """`keys`: the API keys. `max_request_seconds`: None for no time limit; else each request, from
+    its arrival, is cancelled when the limit passes, whether it still waits in the queue or is
+    computing."""
+    expected = [(('Bearer '+key).encode(), authorized_context(key)) for key in keys]
 
     def remaining(deadline):
         return None if deadline is None else max(0., deadline-time.monotonic())
 
     def authorized(request):
+        """The Contesto autorizzato of the request's key; None without a valid key. Every key is
+        compared, so the time taken does not tell which one matched."""
         given = request.headers.get('authorization', '').encode('latin-1', 'replace')
-        return hmac.compare_digest(given, expected)
+        found = None
+        for header, context in expected:
+            if hmac.compare_digest(given, header):
+                found = context
+        return found
 
     def unauthorized():
         return error_response(401, 'missing or invalid API key: send it as "Authorization: Bearer <key>"',
@@ -383,7 +417,8 @@ def build_app(coordinatore, key, keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, ma
         yield 'data: [DONE]\n\n'
 
     async def serve_request(request, is_chat):
-        if not authorized(request):
+        context = authorized(request)
+        if context is None:
             return unauthorized()
         deadline = None if max_request_seconds is None else time.monotonic()+max_request_seconds
         try:
@@ -392,7 +427,7 @@ def build_app(coordinatore, key, keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, ma
             coordinatore.check_room()                 # no tokenization for a request refused anyway
             prepare = coordinatore.prepare_chat if is_chat else coordinatore.prepare_completion
             try:
-                prepared = await asyncio.wait_for(asyncio.to_thread(prepare, *parsed.arguments),
+                prepared = await asyncio.wait_for(asyncio.to_thread(prepare, *parsed.arguments, context=context),
                                                   remaining(deadline))
             except TimeoutError:
                 raise timed_out(max_request_seconds) from None
@@ -480,7 +515,7 @@ def bind(host, port):
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sys.stdout,
           keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, queue_size=DEFAULT_QUEUE_SIZE, max_request_seconds=None,
           shutdown_grace_seconds=DEFAULT_SHUTDOWN_GRACE_SECONDS, max_context=None,
-          reserve_bytes=DEFAULT_RESERVE_BYTES):
+          reserve_bytes=DEFAULT_RESERVE_BYTES, prefix_cache=True):
     import uvicorn
 
     class Server(uvicorn.Server):
@@ -508,10 +543,11 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
         if not registry.intact(manifest):
             raise ServeError(13, 'the active model %s is no longer a verified, complete install: re-run '
                              '`inwime models install %s`' % (record['id'], record['id']))
-    key = api_key()
+    keys = api_keys()
     try:
         coordinatore = Coordinatore(record['id'], record['path'], manifest, queue_size,
-                                    max_context=max_context, reserve_bytes=reserve_bytes)
+                                    max_context=max_context, reserve_bytes=reserve_bytes,
+                                    prefix_cache=prefix_cache)
     except NotServable as error:
         raise ServeError(13, 'the active model %s cannot be served: %s' % (record['id'], error)) from error
     try:
@@ -527,14 +563,20 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
                   '%d bytes = application memory available %d - reserve %d)\n'
                   % (plan.capacity, plan.bound, plan.total_bytes, plan.required['kv'], plan.budget_bytes,
                      plan.available_bytes, plan.reserve_bytes))
-        out.write(catalog.printable('API key file: %s (send it as "Authorization: Bearer <key>")'
-                                    % key_path()) + '\n')
+        if plan.slot_bytes:
+            out.write('prefix cache: 1 slot, retains %d bytes between requests (the session at capacity)\n'
+                      % plan.slot_bytes)
+        else:
+            out.write('prefix cache: off (%s)\n' % ('--no-prefix-cache' if not coordinatore.prefix_cache
+                                                    else 'the Percorso congelato never reuses'))
+        out.write(catalog.printable('API key file: %s, %d API key%s (send one as "Authorization: Bearer '
+                                    '<key>")' % (key_path(), len(keys), 's' if len(keys) > 1 else '')) + '\n')
         if not is_loopback(host):
             out.write('warning: listening on a non-loopback address; anyone who can reach it and holds the '
                       'key can use the server\n')
         out.write('listening on http://%s:%d\n' % (shown, address[1]))
         out.flush()
-        config = uvicorn.Config(build_app(coordinatore, key, keepalive_seconds, max_request_seconds),
+        config = uvicorn.Config(build_app(coordinatore, keys, keepalive_seconds, max_request_seconds),
                                 log_level='warning', access_log=False,
                                 lifespan='off')
         Server(config).run(sockets=[sock])

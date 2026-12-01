@@ -1,0 +1,331 @@
+{
+ "part": "turns",
+ "max_tokens": 24,
+ "runs": {
+  "prefix_cache": {
+   "load": {
+    "seconds": 17.877177838003263,
+    "kernel": "c-fp64-ordered",
+    "operators": {
+     "path": "build/libinwime_ops.so",
+     "native": true,
+     "status": "ok",
+     "detail": "every operator bit-identical to its Python reference",
+     "operators": {
+      "linear": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 4 cases"
+      },
+      "rms_denominators": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 6 cases"
+      },
+      "rms_scale": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      },
+      "add": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      },
+      "rope": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 5 cases"
+      },
+      "attention": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 5 cases"
+      },
+      "silu_mul": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      }
+     }
+    }
+   },
+   "capacity": 16384,
+   "slot_bytes": 814054795,
+   "integrity_read_bytes": 988097824,
+   "turns": [
+    {
+     "prompt_tokens": 47,
+     "completion_token_ids": [
+      1806,
+      29378,
+      44009,
+      304,
+      650,
+      3852,
+      460,
+      1853,
+      23583,
+      23353,
+      11422,
+      650,
+      95689,
+      3016,
+      12743,
+      89268,
+      3815,
+      58896,
+      1853,
+      23583,
+      23353,
+      11,
+      438,
+      325
+     ],
+     "prefix_cache": {
+      "enabled": true,
+      "reused_tokens": 0
+     },
+     "seconds": 36.431643419899046
+    },
+    {
+     "prompt_tokens": 100,
+     "completion_token_ids": [
+      3889,
+      16617,
+      546,
+      1187,
+      12743,
+      6339,
+      1594,
+      18735,
+      285,
+      704,
+      11,
+      650,
+      13529,
+      9446,
+      817,
+      1187,
+      6500,
+      11422,
+      4094,
+      91838,
+      60955,
+      1187,
+      6500,
+      11422
+     ],
+     "prefix_cache": {
+      "enabled": true,
+      "reused_tokens": 70
+     },
+     "seconds": 24.376283480087295
+    },
+    {
+     "prompt_tokens": 146,
+     "completion_token_ids": [
+      1806,
+      29378,
+      44009,
+      304,
+      650,
+      3852,
+      460,
+      1853,
+      23583,
+      23353,
+      12743,
+      89268,
+      3815,
+      58896,
+      1853,
+      23583,
+      23353,
+      13,
+      151645
+     ],
+     "prefix_cache": {
+      "enabled": true,
+      "reused_tokens": 123
+     },
+     "seconds": 18.727453828090802
+    }
+   ],
+   "device_read_bytes": 1078181888
+  },
+  "no_prefix_cache": {
+   "load": {
+    "seconds": 1.1415534920524806,
+    "kernel": "c-fp64-ordered",
+    "operators": {
+     "path": "build/libinwime_ops.so",
+     "native": true,
+     "status": "ok",
+     "detail": "every operator bit-identical to its Python reference",
+     "operators": {
+      "linear": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 4 cases"
+      },
+      "rms_denominators": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 6 cases"
+      },
+      "rms_scale": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      },
+      "add": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      },
+      "rope": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 5 cases"
+      },
+      "attention": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 5 cases"
+      },
+      "silu_mul": {
+       "implementation": "c-fp64-ordered-ops",
+       "passed": true,
+       "detail": "bit-identical to the Python reference on 1 cases"
+      }
+     }
+    }
+   },
+   "capacity": 16384,
+   "slot_bytes": 0,
+   "integrity_read_bytes": 988097824,
+   "turns": [
+    {
+     "prompt_tokens": 47,
+     "completion_token_ids": [
+      1806,
+      29378,
+      44009,
+      304,
+      650,
+      3852,
+      460,
+      1853,
+      23583,
+      23353,
+      11422,
+      650,
+      95689,
+      3016,
+      12743,
+      89268,
+      3815,
+      58896,
+      1853,
+      23583,
+      23353,
+      11,
+      438,
+      325
+     ],
+     "prefix_cache": {
+      "enabled": false,
+      "reused_tokens": 0
+     },
+     "seconds": 26.854158013127744
+    },
+    {
+     "prompt_tokens": 100,
+     "completion_token_ids": [
+      3889,
+      16617,
+      546,
+      1187,
+      12743,
+      6339,
+      1594,
+      18735,
+      285,
+      704,
+      11,
+      650,
+      13529,
+      9446,
+      817,
+      1187,
+      6500,
+      11422,
+      4094,
+      91838,
+      60955,
+      1187,
+      6500,
+      11422
+     ],
+     "prefix_cache": {
+      "enabled": false,
+      "reused_tokens": 0
+     },
+     "seconds": 36.61406109901145
+    },
+    {
+     "prompt_tokens": 146,
+     "completion_token_ids": [
+      1806,
+      29378,
+      44009,
+      304,
+      650,
+      3852,
+      460,
+      1853,
+      23583,
+      23353,
+      12743,
+      89268,
+      3815,
+      58896,
+      1853,
+      23583,
+      23353,
+      13,
+      151645
+     ],
+     "prefix_cache": {
+      "enabled": false,
+      "reused_tokens": 0
+     },
+     "seconds": 40.89579958608374
+    }
+   ],
+   "device_read_bytes": 6062080
+  }
+ },
+ "token_parity": [
+  true,
+  true,
+  true
+ ],
+ "verdict": "PASS",
+ "host": {
+  "python": "3.14.4",
+  "machine": "x86_64",
+  "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+  "cpus": 20,
+  "load_average_before": [
+   1.26171875,
+   1.28271484375,
+   1.265625
+  ],
+  "threads": "1 (single-threaded kernels)",
+  "temperature_and_power": "NOT MEASURED"
+ },
+ "rss_peak_kib": 993848,
+ "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775"
+}
