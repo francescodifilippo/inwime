@@ -1,3 +1,4 @@
 prune tests
 prune tests_inwime
 include native/inwime_ops.h
+include native/inwime_rows.h

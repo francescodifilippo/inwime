@@ -47,6 +47,23 @@ def _linear(impl, scale=1., cancel=0):
     return codes, (y, single)
 
 
+def _linear_block(impl, positions, overflow=False):
+    """A block of positions, as the row kernel interleaves them (groups of 8, 4, then 1), on a tile
+    cut mid-row. With `overflow`, only positions 3, 11, 16 overflow: the first one in the middle of
+    a group, so a kernel that writes more of the group than the reference before stopping differs."""
+    rows, columns, xs, ys = 6, 23, 25, 9
+    w = _values(rows*columns, 13, 1e307 if overflow else 1.)
+    x = _values(positions*xs, 14)
+    if overflow:
+        for p in range(positions):
+            if p not in (3, 11, 16):
+                x[p*xs:(p+1)*xs] = array('d', [v*1e-9 for v in x[p*xs:(p+1)*xs]])
+    y, flag, cut = array('d', [-2.5])*(positions*ys), ctypes.c_int(0), 2*columns+5
+    codes = [impl.linear(w[:cut], cut, x, 1, xs, y, 2, ys, positions, columns, 0, flag),
+             impl.linear(w[cut:], rows*columns-cut, x, 1, xs, y, 2, ys, positions, columns, cut, flag)]
+    return codes, (y,)
+
+
 def _rms(impl, scale, width=80):
     positions, xs = 64, 86
     x = _values(positions*xs, 21, scale)
@@ -114,7 +131,9 @@ def _invalid(impl, name):
 
 CASES = {
     'linear': {'tiles cutting rows': _linear, 'overflow': lambda i: _linear(i, 1e300),
-               'cancelled': lambda i: _linear(i, cancel=1), 'invalid': lambda i: _invalid(i, 'linear')},
+               'cancelled': lambda i: _linear(i, cancel=1), 'invalid': lambda i: _invalid(i, 'linear'),
+               'block of 19': lambda i: _linear_block(i, 19), 'block of 13': lambda i: _linear_block(i, 13),
+               'overflow mid-group': lambda i: _linear_block(i, 19, overflow=True)},
     'rms_denominators': {'unit': lambda i: _rms(i, 1.), 'odd width': lambda i: _rms(i, 1., 83), 'eps scale': lambda i: _rms(i, 1e-3),
                          'overflow': lambda i: _rms(i, 1e200), 'zeros': _rms_zero,
                          'invalid': lambda i: _invalid(i, 'rms_denominators')},
@@ -139,22 +158,24 @@ def _outcome(case, impl):
     return codes, tuple(o.tobytes() for o in outputs)
 
 
+def check_operator(name, candidate, reference=None):
+    """One operator: passed, and the first case that differs."""
+    reference = reference or operators.PythonOps()
+    failed = None
+    for title, case in CASES[name].items():
+        expected, actual = _outcome(case, reference), _outcome(case, candidate)
+        if isinstance(expected, str):
+            raise RuntimeError('the reference %s failed its own case %r: %s' % (name, title, expected))
+        if actual != expected:
+            failed = '%s: %s' % (title, actual if isinstance(actual, str) else 'differs from the Python reference')
+            break
+    return dict(passed=failed is None, cases=len(CASES[name]),
+                detail=failed or 'bit-identical to the Python reference on %d cases' % len(CASES[name]))
+
+
 def check(candidate, reference=None):
     """Per operator: passed, and the first case that differs."""
-    reference = reference or operators.PythonOps()
-    report = {}
-    for name in operators.NAMES:
-        failed = None
-        for title, case in CASES[name].items():
-            expected, actual = _outcome(case, reference), _outcome(case, candidate)
-            if isinstance(expected, str):
-                raise RuntimeError('the reference %s failed its own case %r: %s' % (name, title, expected))
-            if actual != expected:
-                failed = '%s: %s' % (title, actual if isinstance(actual, str) else 'differs from the Python reference')
-                break
-        report[name] = dict(passed=failed is None, cases=len(CASES[name]),
-                            detail=failed or 'bit-identical to the Python reference on %d cases' % len(CASES[name]))
-    return report
+    return {name: check_operator(name, candidate, reference) for name in operators.NAMES}
 
 
 def select(candidate, reference=None):
@@ -185,11 +206,25 @@ def evaluate(env=None):
         return chosen, dict(out, status='fail', detail=detail,
                             operators=described(lambda n: None, lambda n: detail))
     chosen, report = select(native, reference)
+    # The row kernel (#43) replaces the operator `linear` where it passes the same cases.
+    try:
+        rows = operators.NativeRows(path)
+    except (OSError, AttributeError) as error:
+        out['rows'] = dict(passed=False, detail='row kernel not loadable: %s: %s' % (type(error).__name__, error))
+    else:
+        out['rows'] = check_operator('linear', rows, reference)
+        if out['rows']['passed']:
+            chosen['linear'] = rows
+            report['linear'] = dict(report['linear'], detail='row kernel: '+out['rows']['detail'])
     failed = [name for name in operators.NAMES if not report[name]['passed']]
-    out.update(native=any(chosen[n] is native for n in operators.NAMES),
-               status='fail' if failed else 'ok',
-               detail=('operators not equivalent, Python reference used: ' + ', '.join(failed)) if failed
-               else 'every operator bit-identical to its Python reference',
+    rows_detail = ('' if out['rows']['passed'] else
+                   '; row kernel not equivalent, operator linear used: '+out['rows']['detail']
+                   if 'cases' in out['rows'] else '; '+out['rows']['detail']+', operator linear used')
+    out.update(native=any(chosen[n] is not reference for n in operators.NAMES),
+               status='fail' if failed or 'cases' in out['rows'] and not out['rows']['passed']
+               else 'warn' if not out['rows']['passed'] else 'ok',
+               detail=(('operators not equivalent, Python reference used: ' + ', '.join(failed)) if failed
+                       else 'every operator bit-identical to its Python reference') + rows_detail,
                operators=described(lambda n: report[n]['passed'], lambda n: report[n]['detail']))
     return chosen, out
 
