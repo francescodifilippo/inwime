@@ -300,7 +300,7 @@ def test_max_request_seconds_ends_requests_waiting_in_the_queue_and_in_progress(
 
 @pytest.mark.parametrize('args', [('--queue-size', '-1'), ('--max-request-seconds', '0'),
                                   ('--max-request-seconds', 'nan'), ('--shutdown-grace-seconds', '-1'),
-                                  ('--shutdown-grace-seconds', 'inf')])
+                                  ('--shutdown-grace-seconds', 'inf'), ('--threads', '0'), ('--threads', '-2')])
 def test_serve_refuses_invalid_queue_and_time_limits(run, home, active, args):
     import subprocess
     import sys

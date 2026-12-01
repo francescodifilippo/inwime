@@ -515,7 +515,7 @@ def bind(host, port):
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sys.stdout,
           keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, queue_size=DEFAULT_QUEUE_SIZE, max_request_seconds=None,
           shutdown_grace_seconds=DEFAULT_SHUTDOWN_GRACE_SECONDS, max_context=None,
-          reserve_bytes=DEFAULT_RESERVE_BYTES, prefix_cache=True):
+          reserve_bytes=DEFAULT_RESERVE_BYTES, prefix_cache=True, threads=None):
     import uvicorn
 
     class Server(uvicorn.Server):
@@ -547,7 +547,7 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
     try:
         coordinatore = Coordinatore(record['id'], record['path'], manifest, queue_size,
                                     max_context=max_context, reserve_bytes=reserve_bytes,
-                                    prefix_cache=prefix_cache)
+                                    prefix_cache=prefix_cache, threads=threads)
     except NotServable as error:
         raise ServeError(13, 'the active model %s cannot be served: %s' % (record['id'], error)) from error
     try:
@@ -563,6 +563,10 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
                   '%d bytes = application memory available %d - reserve %d)\n'
                   % (plan.capacity, plan.bound, plan.total_bytes, plan.required['kv'], plan.budget_bytes,
                      plan.available_bytes, plan.reserve_bytes))
+        if coordinatore.path == 'additive':
+            out.write('row parallelism: %d thread%s (linear %s); the results do not depend on it\n'
+                      % (coordinatore.threads, 's' if coordinatore.threads > 1 else '',
+                         coordinatore.ops['linear'].name))
         if plan.slot_bytes:
             out.write('prefix cache: 1 slot, retains %d bytes between requests (the session at capacity)\n'
                       % plan.slot_bytes)

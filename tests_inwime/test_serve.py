@@ -208,14 +208,15 @@ def assert_capacity_enforced(server, active, capacity):
 def session_bytes(checkpoint, tokens, path):
     """The memory plan of the Motore's session over the fixture at that capacity, on that path."""
     from inwime.additive import session_plan
-    from inwime.engine import READ_ELEMENTS, TILE_ELEMENTS
+    from inwime.engine import TILES
     from inwime.qwen2_tied import qwen2_catalog
     from inwime_runtime.llama import llama_plan
     from inwime_runtime.safetensors_source import SafetensorsSource
     catalog = qwen2_catalog(SafetensorsSource(checkpoint))
     if path == 'frozen':
-        return llama_plan(catalog, tokens, TILE_ELEMENTS, READ_ELEMENTS, 'sync').total
-    return session_plan(catalog, tokens, tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS).total
+        return llama_plan(catalog, tokens, *TILES['frozen'], 'sync').total
+    tile, read = TILES['additive']
+    return session_plan(catalog, tokens, tile_elements=tile, read_elements=read).total
 
 
 @pytest.mark.parametrize('path', ['additive', 'frozen'])
@@ -538,8 +539,25 @@ def test_the_motore_serves_the_frozen_tokens_through_the_percorso_additivo(run, 
     assert tokens == [21, 32, 28, 14, 24]          # the frozen greedy literal above
     assert computation['path'] == 'percorso additivo'
     expected = 'c-fp64-ordered-ops' if kernels == 'native' else 'python-fp64'
+    assert computation['operators'].pop('linear') == ('c-fp64-rows' if kernels == 'native' else 'python-fp64')
     assert set(computation['operators'].values()) == {expected}
     assert computation['block_positions'] >= 1
+    assert computation['threads'] >= 1
+
+
+@pytest.mark.parametrize('threads', ['1', '3'])
+def test_the_configured_threads_serve_the_frozen_tokens(run, home, active, threads):
+    env = tinyqwen.kernel_env()
+    s = Server(run, home, ('--threads', threads), env=env)
+    try:
+        assert any('row parallelism: %s thread' % threads in line for line in s.banner), s.banner
+        status, body = s.request('POST', '/v1/completions', {'model': active, 'prompt': 't3 t5 t7 t11',
+                                                             'max_tokens': 5, 'inwime_diagnostics': True})
+    finally:
+        s.stop()
+    assert status == 200, body
+    assert body['inwime']['completion_token_ids'] == [21, 32, 28, 14, 24]
+    assert body['inwime']['computation']['threads'] == int(threads)
 
 
 def test_an_operator_that_fails_the_gate_is_served_by_the_python_reference(run, home, active, tmp_path):
@@ -564,6 +582,7 @@ def test_the_rollback_switch_serves_the_same_tokens_through_the_percorso_congela
     tokens, computation = additive_completion(run, home, active, {'INWIME_COMPUTE_PATH': 'frozen'})
     assert tokens == [21, 32, 28, 14, 24]
     assert computation['path'] == 'percorso congelato' and 'operators' not in computation
+    assert computation['threads'] == 1
 
 
 # -- prefix KV cache (#47) --------------------------------------------------------------------

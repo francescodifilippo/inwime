@@ -232,14 +232,49 @@ def test_cgroup_with_unreadable_limits_is_unknown(host):
     assert group['memory_limit'] == 'unknown'
 
 
-def compile_operators(tmp_path, source):
+def compile_operators(tmp_path, source, rows=None):
+    """The operator library from `source`, with the row kernel source `rows` when given."""
     if shutil.which('cc') is None:
         pytest.skip('no C compiler')
-    src, lib = tmp_path/'ops.c', tmp_path/'libops.so'
+    src, lib, sources = tmp_path/'ops.c', tmp_path/'libops.so', [tmp_path/'ops.c']
     src.write_text(source)
+    if rows is not None:
+        (tmp_path/'rows.c').write_text(rows)
+        sources.append(tmp_path/'rows.c')
     subprocess.run(['cc', '-O2', '-std=c11', '-fPIC', '-shared', '-ffp-contract=off', '-fno-builtin',
-                    '-I', str(ROOT/'native'), str(src), '-o', str(lib), '-lm'], check=True)
+                    '-I', str(ROOT/'native'), *map(str, sources), '-o', str(lib), '-lm'], check=True)
     return lib
+
+
+def test_the_row_kernel_is_the_linear_and_the_threads_are_reported(host, tmp_path):
+    from inwime.parallel import default_threads
+    lib = compile_operators(tmp_path, (ROOT/'native/inwime_ops.c').read_text(),
+                            (ROOT/'native/inwime_rows.c').read_text())
+    report = doctor.report(**host.kwargs(env=host.kwargs()['env'] | {'INWIME_OPS_KERNEL': str(lib)}))
+    assert report['operators']['operators']['linear']['implementation'] == 'c-fp64-rows'
+    assert check(report, 'operator-kernel')['status'] == 'ok'
+    assert report['threads'] == dict(default=default_threads(), configurable='inwime serve --threads N')
+    rendered = doctor.render(report)
+    assert 'c-fp64-rows' in rendered and 'threads %d by default' % default_threads() in rendered
+
+
+def test_a_row_kernel_that_reorders_its_sum_leaves_the_operator_linear_and_fails(host, tmp_path):
+    rows = (ROOT/'native/inwime_rows.c').read_text().replace(
+        'for (size_t j = 0; j < number; ++j) {', 'for (size_t j = number; j-- > 0;) {')
+    assert 'j-- > 0' in rows
+    lib = compile_operators(tmp_path, (ROOT/'native/inwime_ops.c').read_text(), rows)
+    report = doctor.report(**host.kwargs(env=host.kwargs()['env'] | {'INWIME_OPS_KERNEL': str(lib)}))
+    assert report['operators']['operators']['linear']['implementation'] == 'c-fp64-ordered-ops'
+    assert report['operators']['rows']['passed'] is False
+    assert check(report, 'operator-kernel')['status'] == 'fail'
+
+
+def test_a_library_without_the_row_kernel_keeps_the_operator_linear_with_a_warning(host, tmp_path):
+    lib = compile_operators(tmp_path, (ROOT/'native/inwime_ops.c').read_text())
+    report = doctor.report(**host.kwargs(env=host.kwargs()['env'] | {'INWIME_OPS_KERNEL': str(lib)}))
+    assert report['operators']['operators']['linear']['implementation'] == 'c-fp64-ordered-ops'
+    assert check(report, 'operator-kernel')['status'] == 'warn'
+    assert 'row kernel' in check(report, 'operator-kernel')['message']
 
 
 def test_operators_disabled_fall_back_to_python_with_warning(host):
@@ -250,7 +285,8 @@ def test_operators_disabled_fall_back_to_python_with_warning(host):
 
 
 def test_operator_kernel_passes_the_gate(host, tmp_path):
-    lib = compile_operators(tmp_path, (ROOT/'native/inwime_ops.c').read_text())
+    lib = compile_operators(tmp_path, (ROOT/'native/inwime_ops.c').read_text(),
+                            (ROOT/'native/inwime_rows.c').read_text())
     report = doctor.report(**host.kwargs(env=host.kwargs()['env'] | {'INWIME_OPS_KERNEL': str(lib)}))
     assert report['operators']['native'] is True
     assert check(report, 'operator-kernel')['status'] == 'ok'

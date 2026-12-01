@@ -53,6 +53,7 @@ from inwime_runtime.tokenizer import LlamaTokenizer
 
 from . import capacity, catalog, chat, gate, kernel, probe, snapshot
 from .additive import AdditiveQwen2Runtime, CancelSignal, session_plan
+from .parallel import RowParallel, default_threads, valid_threads
 from .prefix_cache import PrefixSlot
 from .qwen2_tied import qwen2_catalog
 from .generation import Sampling, TextStream
@@ -63,7 +64,11 @@ from .generation import Sampling, TextStream
 # bounds both anyway.
 DEFAULT_CHAT_MAX_TOKENS = 512
 
-TILE_ELEMENTS = READ_ELEMENTS = 262144     # the sessions' weight tile and read size
+TILE_ELEMENTS = READ_ELEMENTS = 262144     # the Percorso congelato's weight tile and read size
+# The Percorso additivo's (#43): a range of a 262144-element tile is too short for the threads
+# (waking one costs tens of microseconds on the certified host); 16 MiB FP64 tile, 4 MiB staging.
+ADDITIVE_TILE_ELEMENTS = ADDITIVE_READ_ELEMENTS = 1 << 21
+TILES = {'frozen': (TILE_ELEMENTS, READ_ELEMENTS), 'additive': (ADDITIVE_TILE_ELEMENTS, ADDITIVE_READ_ELEMENTS)}
 
 DEFAULT_QUEUE_SIZE = 4            # requests waiting behind the one in progress
 
@@ -125,13 +130,16 @@ class Coordinatore:
     _guard = threading.Lock()
 
     def __init__(self, model_id, directory, manifest=None, queue_size=DEFAULT_QUEUE_SIZE, *,
-                 max_context=None, reserve_bytes=capacity.DEFAULT_RESERVE_BYTES, prefix_cache=True):
+                 max_context=None, reserve_bytes=capacity.DEFAULT_RESERVE_BYTES, prefix_cache=True,
+                 threads=None):
         """`manifest`: the install manifest of a Checkpoint in the Hugging Face cache; None for an
         imported directory in the frozen loader's format. `queue_size`: requests that may wait
         behind the one in progress. `max_context`: upper limit of the context capacity (None: the
         certified default of the Checkpoint, else its context). `reserve_bytes`: application
         memory the capacity plan leaves to transient allocations. `prefix_cache`: False disables the
-        reuse of the prefix KV between requests."""
+        reuse of the prefix KV between requests. `threads`: threads of the Percorso additivo's row
+        parallelism (#43; None: `parallel.default_threads()`); they never change a bit of the results,
+        so they are not part of the prefix cache's compatibility key."""
         with Coordinatore._guard:
             if Coordinatore._instance is not None:
                 raise RuntimeError('a Coordinatore already exists in this process')
@@ -140,7 +148,8 @@ class Coordinatore:
         self.queue_size = queue_size
         self.max_context, self.reserve_bytes = max_context, reserve_bytes
         self.prefix_cache = prefix_cache
-        self.catalog = self.slot = None
+        self.threads = default_threads() if threads is None else valid_threads(threads)
+        self.catalog = self.slot = self.parallel = None
         self._queue_lock = threading.Condition()
         self._waiting = collections.deque()
         self._running = None
@@ -179,6 +188,8 @@ class Coordinatore:
                     self._queue_lock.notify_all()
         if self.slot is not None:
             self.slot.release()             # on the worker, which owns the session
+        if self.parallel is not None:
+            self.parallel.close()
 
     def _refuse(self, limit):
         """EngineError 503 when the Coordinatore is closing; with `limit`, 429 when the job in
@@ -265,6 +276,10 @@ class Coordinatore:
             raise NotServable('%s=%r: expected one of %s' % (PATH_ENV, self.path, ', '.join(PATHS)))
         self.math = math_backend()
         self.ops, self.operators = gate.evaluate()
+        if self.path == 'additive':
+            self.parallel = RowParallel(self.threads)
+        else:
+            self.threads = 1                # the Percorso congelato computes on one thread
         self.tied = config.get('tie_word_embeddings') is True
         self.reuses = bool(self.prefix_cache) and self.path == 'additive'
         try:
@@ -328,7 +343,7 @@ class Coordinatore:
                                      'special_tokens_map.json', 'added_tokens.json')),
                 ('configuration', digest('config.json'), adapter.spec),
                 ('path', self.path, self.math.name, tuple(sorted((n, o.name) for n, o in self.ops.items())),
-                 TILE_ELEMENTS, READ_ELEMENTS),
+                 *TILES[self.path]),
                 ('kv', self._plan(adapter, self.context).arrays['kv']))     # arena, element count, type
 
     def _unchanged(self, runtime):
@@ -346,19 +361,20 @@ class Coordinatore:
     def _plan(self, adapter, tokens):
         """The memory plan of a session of `tokens` positions on the active Percorso computazionale."""
         if self.path == 'frozen':
-            return llama_plan(adapter, tokens, TILE_ELEMENTS, READ_ELEMENTS, 'sync')
-        return session_plan(adapter, tokens, tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
+            return llama_plan(adapter, tokens, *TILES['frozen'], 'sync')
+        tile, read = TILES['additive']
+        return session_plan(adapter, tokens, tile_elements=tile, read_elements=read)
 
     def _session(self, positions, integrity):
         # An imported directory is read again for each session, as `Qwen2Runtime` does.
         adapter = (self.catalog if self.catalog is not None
                    else qwen2_catalog(SafetensorsSource(self.directory)))
-        tiles = dict(tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
+        tiles = dict(zip(('tile_elements', 'read_elements'), TILES[self.path]))
         if self.path == 'frozen':
             return CatalogQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
                                        **tiles)
         return AdditiveQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
-                                    ops=self.ops, **tiles)
+                                    ops=self.ops, parallel=self.parallel, **tiles)
 
     # -- requests -----------------------------------------------------------------------------
     #
@@ -487,7 +503,7 @@ class Coordinatore:
                                 'prefix_cache': {'enabled': reuse, 'reused_tokens': reused}}}
 
     def _computation(self, runtime):
-        out = {'path': PATHS[self.path], 'kernel': self.math.name,
+        out = {'path': PATHS[self.path], 'kernel': self.math.name, 'threads': self.threads,
                'adapter': 'TiedQwen2Catalog (additive, tied head)' if self.tied else 'Qwen2Catalog (frozen)'}
         if self.path == 'additive':
             out.update(block_positions=runtime.block,

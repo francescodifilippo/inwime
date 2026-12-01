@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, gate, kernel, probe, storage, wsl_host
+from . import __version__, gate, kernel, parallel, probe, storage, wsl_host
 
 SCHEMA = 'inwime-doctor/1'
 
@@ -45,7 +45,8 @@ def report(*, root='/', env=None, paths=None, host_query=True, margin_bytes=stor
                generated_utc=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                system=system, cpu=probe.cpu(root), memory=memory,
                host_query=dict(enabled=bool(system['wsl'] and host_query), available=host is not None),
-               storage=entries, cpu_kernel=kernel.describe(env), operators=gate.describe(env))
+               storage=entries, cpu_kernel=kernel.describe(env), operators=gate.describe(env),
+               threads=dict(default=parallel.default_threads(), configurable='inwime serve --threads N'))
     out['checks'] = checks(out)
     out['status'] = max((c['status'] for c in out['checks']), key=SEVERITY.index, default='ok')
     return out
@@ -154,7 +155,8 @@ def render(r):
              f"CPU kernel {r['cpu_kernel']['implementation']}"
              + (f" ({r['cpu_kernel']['path']})" if r['cpu_kernel']['path'] else ''),
              '         operators ' + ', '.join(sorted({o['implementation'] for o in r['operators']['operators'].values()}))
-             + (f" ({r['operators']['path']})" if r['operators']['path'] else '')]
+             + (f" ({r['operators']['path']})" if r['operators']['path'] else ''),
+             f"         threads {r['threads']['default']} by default ({r['threads']['configurable']})"]
     for e in r['storage']:
         lines.append(f"Storage  {e['path']} -> {e['backing']} on {e['mount_point']} ({e['fstype']})"
                      f" | free {size(e['physical_free_bytes'])} physical, {size(e['linux_free_bytes'])} in Linux"
