@@ -304,6 +304,15 @@ class AdditiveQwen2Runtime:
             raise ValueError('truncation must keep 0 .. %d positions' % self.length)
         self._published = (length, self.version+1)
 
+    def kept(self, tokens):
+        """How many published positions `extend_to(tokens)` keeps: the longest published prefix of
+        `tokens`, short of their last token (whose logits it computes)."""
+        published = self.control.buffers['tokens']
+        keep, limit = 0, min(self.length, len(tokens)-1)
+        while keep < limit and published[keep] == tokens[keep]:
+            keep += 1
+        return keep
+
     def extend_to(self, tokens, *, cancel_event=None, trace=None):
         """Bring the session to `tokens` and return the result of their last position.
 
@@ -312,10 +321,7 @@ class AdditiveQwen2Runtime:
         writing anything; then prefills the remaining tokens as a pure extension."""
         self._check_idle()
         self._check_tokens(tokens, 0)
-        published = self.control.buffers['tokens']
-        keep, limit = 0, min(self.length, len(tokens)-1)
-        while keep < limit and published[keep] == tokens[keep]:
-            keep += 1
+        keep = self.kept(tokens)
         if keep < self.length:
             self.truncate(keep)
         return self.prefill(tokens[keep:], cancel_event=cancel_event, trace=trace)

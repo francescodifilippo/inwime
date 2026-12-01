@@ -105,3 +105,15 @@ def test_the_certified_checkpoints_carry_their_upper_limits():
     assert limit('Qwen/Qwen2.5-7B-Instruct', 'a09a35458c702b33eeacc393d103063234e8bc28') == 8192
     assert limit('Qwen/Qwen2.5-7B-Instruct', '0'*40) is None                   # another Revisione
     assert limit(None, None) is None                                           # an imported directory
+
+
+def test_the_prefix_slot_retains_the_session_at_capacity_and_adds_nothing_besides_it(tmp_path):
+    memory = host_memory(tmp_path, available=1*GIB)
+    off = capacity.plan(additive(QWEN25_05B), context=32768, upper_limit=16384, memory=memory,
+                        reserve_bytes=256*MIB)
+    on = capacity.plan(additive(QWEN25_05B), context=32768, upper_limit=16384, memory=memory,
+                       reserve_bytes=256*MIB, prefix_slot=True)
+    assert on.capacity == off.capacity and on.required == off.required      # the slot is the session
+    assert on.slot_bytes == on.total_bytes > on.capacity*49152          # its KV and the rest
+    assert on.describe()['prefix_cache'] == {'slots': 1, 'retained_bytes': on.total_bytes}
+    assert off.describe()['prefix_cache'] == {'slots': 0, 'retained_bytes': 0}
