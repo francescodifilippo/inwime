@@ -83,6 +83,9 @@ def build_parser():
                    help='upper limit of the context capacity; the capacity plan may lower it to what the '
                    'memory allows (default: 16384 for the certified Qwen2.5-0.5B-Instruct, 8192 for '
                    'Qwen2.5-7B-Instruct, else the model context)')
+    v.add_argument('--no-prefix-cache', action='store_true',
+                   help='never reuse the prefix KV of a previous request (default: one slot, reused only '
+                   'under the same API key and only for exactly matching tokens)')
     v.add_argument('--memory-reserve-mib', type=float, default=server.DEFAULT_RESERVE_BYTES/2**20,
                    help='application memory the capacity plan leaves to transient allocations '
                    '(default: %g)' % (server.DEFAULT_RESERVE_BYTES/2**20))
@@ -110,7 +113,8 @@ def serve_main(parser, args):
                             max_request_seconds=args.max_request_seconds,
                             shutdown_grace_seconds=args.shutdown_grace_seconds,
                             max_context=args.max_context,
-                            reserve_bytes=int(args.memory_reserve_mib*2**20))
+                            reserve_bytes=int(args.memory_reserve_mib*2**20),
+                            prefix_cache=not args.no_prefix_cache)
     except server.ServeError as error:
         sys.stderr.write('inwime: %s\n' % catalog.printable(error))
         return error.exit_status
