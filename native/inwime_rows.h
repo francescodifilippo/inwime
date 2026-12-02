@@ -6,6 +6,8 @@
  * in increasing column order, a nonfinite finished row reported as INWIME_OPS_NONFINITE. Same
  * status codes, same cancellation frequency (one read of *cancel before each row segment, at most
  * positions*columns multiply-adds between two reads), same bytes in y, also after an error.
+ * (A call split across threads by inwime/parallel.py keeps the bits of every finished call and
+ * the status of a nonfinite output, not the bytes after an error: the other ranges go on.)
  *
  * What changes is the schedule: each pass over a row segment computes 8 positions (then 4, then
  * 1) on independent accumulators, so that the FP64 additions of different positions overlap

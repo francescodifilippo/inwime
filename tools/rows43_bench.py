@@ -11,11 +11,14 @@ tiles) with a `RowParallel` of `--threads`, then `--decode` greedy decode steps.
 - logical weight bytes the Gestore delle regioni read, and the bytes the process really fetched
   from storage (`read_bytes` of /proc/self/io: zero when every page came from the page cache);
 - peak RSS, the memory plan;
-- host state before and after: load average, AC/battery and power scheme of the Windows host
-  (PowerShell), CPU temperature when readable (on this host it is not: NOT MEASURED).
+- host state before, right after the prefill and at the end: load average, AC/battery, power
+  scheme and processor performance (% of nominal, % of maximum frequency: a throttling CPU shows
+  here) of the Windows host (PowerShell), CPU temperature when readable (on this host it is not:
+  NOT MEASURED). Each run first waits for a 1-minute load average below 1.5.
 
 `--cache cold` evicts the Checkpoint files from the Linux page cache after the Motore's start-up
-check (posix_fadvise DONTNEED: no root, nothing written) right before the prefill; the WSL2
+check (posix_fadvise DONTNEED: no root, nothing written) right before the prefill and before each
+decode step, so every call reads its weights from storage; the WSL2
 VHDX may still be cached by the Windows host, which this cannot control. `--cache warm` keeps
 the pages the start-up check has just read (the whole Checkpoint, when it fits the page cache).
 
@@ -33,9 +36,9 @@ import resource
 import subprocess
 import time
 
-from inwime import registry
+from inwime import gate, registry
 from inwime.additive import AdditiveQwen2Runtime
-from inwime.engine import TILES, Coordinatore
+from inwime.engine import Coordinatore, tiles
 from inwime.parallel import RowParallel
 
 REPO_ID = 'Qwen/Qwen2.5-0.5B-Instruct'
@@ -47,7 +50,9 @@ POWER_SCRIPT = (
     "'SCHEME|' + (powercfg /getactivescheme);"
     "try { Get-CimInstance -Namespace root/wmi MSAcpi_ThermalZoneTemperature -ErrorAction Stop |"
     " % { 'T|{0}|{1}' -f $_.InstanceName, (($_.CurrentTemperature/10)-273.15) } }"
-    " catch { 'T|NOT MEASURED|' + $_.Exception.Message }")
+    " catch { 'T|NOT MEASURED|' + $_.Exception.Message };"
+    "Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter \"Name='_Total'\" |"
+    " % { 'PERF|{0}|{1}' -f $_.PercentProcessorPerformance, $_.PercentofMaximumFrequency }")
 BATTERY_STATUS = {1: 'discharging (battery)', 2: 'AC connected'}
 
 
@@ -69,7 +74,19 @@ def power_state():
             out['power_scheme'] = rest.strip()
         elif kind == 'T':
             out['temperatures'].append(rest)
+        elif kind == 'PERF':
+            performance, _, maximum = rest.partition('|')
+            out['percent_processor_performance'] = int(performance) if performance.isdigit() else None
+            out['percent_of_maximum_frequency'] = int(maximum) if maximum.isdigit() else None
     return out
+
+
+def cool_down(limit=1.5, timeout=900):
+    """Wait, at most `timeout` seconds, until the 1-minute load average is below `limit`."""
+    began = time.monotonic()
+    while os.getloadavg()[0] >= limit and time.monotonic()-began < timeout:
+        time.sleep(5)
+    return dict(limit=limit, waited_seconds=round(time.monotonic()-began, 1), load_average=os.getloadavg())
 
 
 def host_state():
@@ -111,6 +128,7 @@ def digest(*buffers):
 
 
 def run(args):
+    cooled = cool_down()
     before = host_state()
     model_id = '%s@%s' % (REPO_ID, REVISION)
     manifest = registry.read_json(registry.manifest_path(REPO_ID, REVISION))
@@ -120,45 +138,60 @@ def run(args):
     m.close()          # its catalog, kernel, operators and tokenizer are reused on this thread
     ids = prompt_ids(m.tokenizer, args.tokens)
     capacity = len(ids)+args.decode
-    calls = []
-    with RowParallel(args.threads) as parallel, AdditiveQwen2Runtime(
-            m.catalog, capacity, integrity='metadata', math_backend=m.math, ops=m.ops,
-            parallel=parallel, tile_elements=TILES['additive'][0], read_elements=TILES['additive'][1]) as r:
-        vocab = r.spec.vocab
-        evicted = evict(manifest['snapshot_dir']) if args.cache == 'cold' else 0
-        read_before, stats_before = storage_read_bytes(), r.stats()
-        token = None
-        for step in range(1+args.decode):
-            began = time.monotonic()
-            with (r.prefill(ids) if step == 0 else r.decode(token)) as out:
-                seconds = time.monotonic()-began
-                logits = out.logits
-                token = max(range(vocab), key=logits.__getitem__)      # greedy, lowest id on ties
-                calls.append(dict(kind='prefill' if step == 0 else 'decode', seconds=seconds, token=token,
-                                  logits_sha256=digest(logits)))
-                if step == args.decode:          # the published KV after the last call
-                    kv_sha256 = digest(*(v for pair in out.kv for v in pair))
-            if step == 0:
-                prefill_storage = storage_read_bytes()-read_before
-                prefill_logical = r.stats()['inference_read_bytes']-stats_before['inference_read_bytes']
-        stats = r.stats()
-        plan = dict(r.plan.required)
+    sizes = tiles('additive', args.threads)
+    # As the Motore: the parallel gate first, and no RowParallel on one thread.
+    parallel_gate = gate.check_parallel(m.ops, m.math, args.threads) if args.threads > 1 else None
+    if parallel_gate is not None and not parallel_gate['passed']:
+        raise SystemExit('parallel gate failed: %s' % parallel_gate['detail'])
+    parallel = RowParallel(args.threads) if args.threads > 1 else None
+    calls, evicted = [], 0
+    try:
+        with AdditiveQwen2Runtime(m.catalog, capacity, integrity='metadata', math_backend=m.math,
+                                  ops=m.ops, parallel=parallel, **sizes) as r:
+            vocab, token = r.spec.vocab, None
+            for step in range(1+args.decode):
+                if args.cache == 'cold':     # before every call: decode steps read from storage too
+                    evicted += evict(manifest['snapshot_dir'])
+                read_before, logical_before = storage_read_bytes(), r.stats()['inference_read_bytes']
+                began = time.monotonic()
+                with (r.prefill(ids) if step == 0 else r.decode(token)) as out:
+                    seconds = time.monotonic()-began
+                    logits = out.logits
+                    token = max(range(vocab), key=logits.__getitem__)      # greedy, lowest id on ties
+                    calls.append(dict(kind='prefill' if step == 0 else 'decode', seconds=seconds, token=token,
+                                      logits_sha256=digest(logits),
+                                      storage_read_bytes=storage_read_bytes()-read_before,
+                                      logical_read_bytes=r.stats()['inference_read_bytes']-logical_before))
+                    if step == args.decode:          # the published KV after the last call
+                        kv_sha256 = digest(*(v for pair in out.kv for v in pair))
+                if step == 0:
+                    after_prefill = host_state()     # the host right after the long load
+            stats = r.stats()
+            plan = dict(r.plan.required)
+    finally:
+        if parallel is not None:
+            parallel.close()
     prefill, decodes = calls[0], calls[1:]
     return dict(
         part='run', model=model_id, threads=args.threads, cache=args.cache, prompt_tokens=len(ids),
         prompt_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
         operators=stats['operators'], kernel=stats['math_backend'], block=stats['block_positions'],
-        tile_elements=TILES['additive'][0], min_work=parallel.min_work, min_expand=parallel.min_expand,
+        tile_elements=sizes['tile_elements'], read_elements=sizes['read_elements'], parallel_gate=parallel_gate,
+        min_work=parallel and parallel.min_work, min_expand=parallel and parallel.min_expand,
         prefill_seconds=prefill['seconds'], prefill_tokens_per_second=len(ids)/prefill['seconds'],
         decode_seconds=[c['seconds'] for c in decodes],
         decode_tokens_per_second=len(decodes)/sum(c['seconds'] for c in decodes) if decodes else None,
         greedy_tokens=[c['token'] for c in calls], logits_sha256=[c['logits_sha256'] for c in calls],
         kv_sha256=kv_sha256, evicted_bytes=evicted,
-        prefill_logical_read_bytes=prefill_logical, prefill_storage_read_bytes=prefill_storage,
+        prefill_logical_read_bytes=prefill['logical_read_bytes'],
+        prefill_storage_read_bytes=prefill['storage_read_bytes'],
+        decode_logical_read_bytes=[c['logical_read_bytes'] for c in decodes],
+        decode_storage_read_bytes=[c['storage_read_bytes'] for c in decodes],
         bf16_expand_ns=stats['bf16_expand_ns'], plan_bytes=plan, plan_total=sum(plan.values()),
         peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
         host=dict(python=platform.python_version(), kernel_release=platform.release(), cpus=os.cpu_count(),
-                  affinity=len(os.sched_getaffinity(0)), before=before, after=host_state()))
+                  affinity=len(os.sched_getaffinity(0)), cool_down=cooled, before=before,
+                  after_prefill=after_prefill, after=host_state()))
 
 
 def summary(paths):
@@ -168,7 +201,7 @@ def summary(paths):
         groups.setdefault((r['prompt_tokens'], len(r['decode_seconds'])), []).append(r)
     out = []
     for (tokens, _), group in sorted(groups.items()):
-        reference = min(group, key=lambda r: r['threads'])
+        reference = next((r for r in group if r['threads'] == 1), None)   # bits of one thread
         for r in sorted(group, key=lambda r: (r['cache'], r['threads'])):
             out.append(dict(
                 prompt_tokens=tokens, threads=r['threads'], cache=r['cache'],
@@ -176,9 +209,8 @@ def summary(paths):
                 prefill_tokens_per_second=round(r['prefill_tokens_per_second'], 2),
                 decode_tokens_per_second=r['decode_tokens_per_second'] and round(r['decode_tokens_per_second'], 2),
                 storage_read_bytes=r['prefill_storage_read_bytes'], peak_rss_bytes=r['peak_rss_bytes'],
-                bits_equal_to_threads=reference['threads'],
-                bits_equal=(r['logits_sha256'] == reference['logits_sha256']
-                            and r['kv_sha256'] == reference['kv_sha256'])))
+                bits_equal_to_one_thread=None if reference is None else (
+                    r['logits_sha256'] == reference['logits_sha256'] and r['kv_sha256'] == reference['kv_sha256'])))
     return out
 
 

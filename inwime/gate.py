@@ -19,6 +19,7 @@ from array import array
 import ctypes
 
 from . import ops as operators
+from .kernel import _fixture as kernel_fixture
 
 EDGES = (0., -0., 5e-324, -5e-324, 2.2250738585072014e-308, -1e-300, 1e-160, 1., -1., .5,
          3.0000000000000004, -7.25)
@@ -217,17 +218,61 @@ def evaluate(env=None):
             chosen['linear'] = rows
             report['linear'] = dict(report['linear'], detail='row kernel: '+out['rows']['detail'])
     failed = [name for name in operators.NAMES if not report[name]['passed']]
-    rows_detail = ('' if out['rows']['passed'] else
-                   '; row kernel not equivalent, operator linear used: '+out['rows']['detail']
-                   if 'cases' in out['rows'] else '; '+out['rows']['detail']+', operator linear used')
-    out.update(native=any(chosen[n] is not reference for n in operators.NAMES),
-               status='fail' if failed or 'cases' in out['rows'] and not out['rows']['passed']
-               else 'warn' if not out['rows']['passed'] else 'ok',
-               detail=(('operators not equivalent, Python reference used: ' + ', '.join(failed)) if failed
-                       else 'every operator bit-identical to its Python reference') + rows_detail,
-               operators=described(lambda n: report[n]['passed'], lambda n: report[n]['detail']))
+    if failed:
+        status, detail = 'fail', 'operators not equivalent, Python reference used: ' + ', '.join(failed)
+    else:
+        status, detail = 'ok', 'every operator bit-identical to its Python reference'
+    rows_report = out['rows']
+    if 'cases' in rows_report and not rows_report['passed']:      # a build defect: it differs
+        status = 'fail'
+        detail += '; row kernel not equivalent, operator linear used: ' + rows_report['detail']
+    elif not rows_report['passed']:                                # an older library without it
+        status = 'warn' if status == 'ok' else status
+        detail += '; %s, operator linear used' % rows_report['detail']
+    out.update(native=any(chosen[n] is not reference for n in operators.NAMES), status=status,
+               detail=detail, operators=described(lambda n: report[n]['passed'], lambda n: report[n]['detail']))
     return chosen, out
 
 
 def describe(env=None):
     return evaluate(env)[1]
+
+
+def _expansion(backend):
+    raw, _ = kernel_fixture(rows=17, columns=61)
+    out = array('d', [0.])*(17*61+3)
+    backend.expand(memoryview(raw), 17*61, out, 3)
+    return out.tobytes()
+
+
+def check_parallel(ops, math_backend, threads):
+    """Row parallelism (#43) on this host at `threads`: `linear`, `attention` and the BF16
+    expansion, split as far as their rows allow, against the same implementations on one call.
+
+    Every case of `linear` and `attention` must give the status of one call and, when that call
+    succeeds, the same bytes (after an error a split call's other ranges go on, so only the
+    status is compared). Run when the Motore loads, before it uses the threads; a failure leaves
+    the Motore on one thread."""
+    from .parallel import RowParallel
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel:
+        split = parallel.operators(ops)
+        for name in ('linear', 'attention'):
+            for title, case in CASES[name].items():
+                expected, actual = _outcome(case, ops[name]), _outcome(case, split[name])
+                if isinstance(expected, tuple) and any(code != operators.OK for code in expected[0]):
+                    same = isinstance(actual, tuple) and actual[0] == expected[0]
+                else:
+                    same = actual == expected
+                if not same:
+                    return dict(passed=False, threads=threads,
+                                detail='%s on %d threads, %s: differs from one call' % (name, threads, title))
+        if math_backend is not None:
+            try:
+                same = _expansion(parallel.math(math_backend)) == _expansion(math_backend)
+            except Exception:              # an implementation that raises is not equivalent
+                same = False
+            if not same:
+                return dict(passed=False, threads=threads,
+                            detail='BF16 expansion on %d threads differs from one call' % threads)
+    return dict(passed=True, threads=threads,
+                detail='linear, attention and BF16 expansion on %d threads bit-identical to one call' % threads)

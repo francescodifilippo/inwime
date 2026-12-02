@@ -210,8 +210,8 @@ class NativeOps:
             raise ValueError('operator dimensions must be nonnegative integers')
 
     def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
-        return _linear(self, self.kernels['linear'], w, count, x, xo, xs, y, yo, ys, positions,
-                       columns, start, cancel)
+        return _linear(self.kernels['linear'], w, count, x, xo, xs, y, yo, ys, positions, columns,
+                       start, cancel)
 
     def rms_denominators(self, x, xo, xs, positions, width, eps, out):
         self._sizes(xs, positions, width)
@@ -267,15 +267,15 @@ class NativeOps:
         return self.kernels['silu_mul'](self._arena(gate, 0, count), self._arena(up, 0, count), count)
 
 
-def _linear(owner, kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
-    """A native `linear` call, its arenas checked first."""
-    owner._sizes(count, xs, ys, positions, columns, start)
+def _linear(kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
+    """A native `linear` call (operator or row kernel), its arenas checked first."""
+    NativeOps._sizes(count, xs, ys, positions, columns, start)
     if not columns or not count or not positions:
         return INVALID if not columns else OK
-    last_row = (start+count-1)//columns
+    last_row, arena = (start+count-1)//columns, NativeOps._arena
     return kernel(
-        owner._arena(w, 0, count), count, owner._arena(x, xo, _rows(positions, xs, columns)), xs,
-        owner._arena(y, yo, _rows(positions, ys, last_row+1)), ys, positions, columns, start,
+        arena(w, 0, count), count, arena(x, xo, _rows(positions, xs, columns)), xs,
+        arena(y, yo, _rows(positions, ys, last_row+1)), ys, positions, columns, start,
         ctypes.byref(cancel))
 
 
@@ -284,7 +284,6 @@ class NativeRows:
     bytes of the reference, computing several positions per pass on independent accumulators.
     It is in the operator library; an older library without it leaves `NativeOps.linear`."""
     name = 'c-fp64-rows'
-    _arena, _sizes = staticmethod(NativeOps._arena), staticmethod(NativeOps._sizes)
 
     def __init__(self, library):
         self.path = str(library)
@@ -299,8 +298,7 @@ class NativeRows:
         self.kernel.restype = ctypes.c_int
 
     def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
-        return _linear(self, self.kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start,
-                       cancel)
+        return _linear(self.kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel)
 
 
 def locate(env=None):

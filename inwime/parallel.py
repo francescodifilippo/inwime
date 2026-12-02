@@ -14,9 +14,10 @@ releases the GIL around each kernel call, so the native ranges run at the same t
 
 Bits: every output element is computed by the same kernel, from the same inputs, in the same
 order as in one call on one thread, so the outputs do not depend on the number of threads.
-Status: the first range, in row order, that does not return OK gives the status of the call; an
-exception is raised again after every range has finished, the first one in range order. After an
-error the outputs are unspecified (other ranges went on) and the runtime publishes nothing.
+Status: the first range, in row order (head order for attention), that does not return OK gives
+the status of the call; an exception is raised again after every range has finished, the first
+one in range order. A nonfinite output gives the status one call gives, but not its output bytes:
+the other ranges went on. The runtime publishes nothing after an error.
 Cancellation: every range reads the same flag at the kernel's declared frequency.
 
 Buffer budget: no arena of its own. The ranges share the session's arenas, all in its memory
@@ -60,11 +61,10 @@ def _first_failure(codes):
 
 
 class RowParallel:
-    def __init__(self, threads, *, min_work=DEFAULT_MIN_WORK, min_expand=None):
+    def __init__(self, threads, *, min_work=DEFAULT_MIN_WORK, min_expand=DEFAULT_MIN_EXPAND):
         """`min_work`: multiply-adds per range, at least; `min_expand`: elements per range of the
-        expansion, at least (None: DEFAULT_MIN_EXPAND, or 0 when `min_work` is 0)."""
+        expansion, at least. 0 splits every call as far as its rows allow (tests, gate)."""
         self.threads = valid_threads(threads)
-        min_expand = (DEFAULT_MIN_EXPAND if min_work else 0) if min_expand is None else min_expand
         for value in (min_work, min_expand):
             if type(value) is not int or value < 0:
                 raise ValueError('min_work and min_expand must be nonnegative integers')
@@ -112,10 +112,19 @@ class RowParallel:
                 results[0] = tasks[0]()
             except BaseException as error:
                 errors[0] = error
-            finally:
-                for _ in range(1, len(tasks)):   # no range is still writing when the call returns
+            # Every range reports before the call returns, even if this thread is interrupted
+            # meanwhile: no range is still writing, and no stale report is left for the next call.
+            pending, interrupted = len(tasks)-1, None
+            while pending:
+                try:
                     index, result, error = self._outbox.get()
-                    results[index], errors[index] = result, error
+                except BaseException as error:
+                    interrupted = interrupted or error
+                    continue
+                results[index], errors[index] = result, error
+                pending -= 1
+        if interrupted is not None:
+            raise interrupted
         first = next((error for error in errors if error is not None), None)
         if first is not None:
             raise first
@@ -151,28 +160,47 @@ class RowParallel:
         self.close()
 
 
-class ParallelLinear:
+class _Split:
+    """An implementation of `base` whose calls `RowParallel` splits; same name, same bits."""
+
     def __init__(self, parallel, base):
         self.parallel, self.base, self.name = parallel, base, base.name
 
-    def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
-        base = self.base
-        if (type(columns) is not int or columns <= 0 or type(count) is not int or count <= 0
-                or type(start) is not int or start < 0 or type(positions) is not int or positions <= 0):
-            return base.linear(w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel)
+    def _run(self, tasks):
+        return _first_failure(self.parallel.run(tasks))
+
+
+def _nonnegative(*values):
+    return all(type(v) is int and v >= 0 for v in values)
+
+
+class ParallelLinear(_Split):
+    def _edges(self, count, positions, columns, start, ys):
+        """Range edges within the tile, or None to keep the call whole: an invalid call (the base
+        reports it), work too small, or rows of different positions that overlap (0 < ys <= the
+        last row), where disjoint rows would not mean disjoint outputs."""
+        if not _nonnegative(count, positions, columns, start, ys) or not (count and positions and columns):
+            return None
         first, last = start//columns, (start+count-1)//columns
+        if positions > 1 and 0 < ys <= last:
+            return None
         rows = last-first+1
         parts = self.parallel.parts(count*positions, rows)
         if parts == 1:
-            return base.linear(w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel)
+            return None
         # Range k: rows first + rows*k//parts onwards; its elements, relative to the tile.
-        edges = [0] + [(first+rows*k//parts)*columns-start for k in range(1, parts)] + [count]
+        return [0] + [(first+rows*k//parts)*columns-start for k in range(1, parts)] + [count]
+
+    def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
+        base, edges = self.base, self._edges(count, positions, columns, start, ys)
+        if edges is None:
+            return base.linear(w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel)
         view = memoryview(w)
 
         def task(a, b):
             return lambda: base.linear(view[a:b], b-a, x, xo, xs, y, yo, ys, positions, columns,
                                        start+a, cancel)
-        return _first_failure(self.parallel.run([task(a, b) for a, b in zip(edges, edges[1:])]))
+        return self._run([task(a, b) for a, b in zip(edges, edges[1:])])
 
 
 def _balanced(costs, parts):
@@ -185,50 +213,48 @@ def _balanced(costs, parts):
     return edges+[len(costs)]
 
 
-class ParallelAttention:
-    def __init__(self, parallel, base):
-        self.parallel, self.base, self.name = parallel, base, base.name
+class ParallelAttention(_Split):
+    def _units(self, positions, first, heads, kv_heads, dim, qs, kvs, out_stride):
+        """Per range, its (head, first position, end position) units; None to keep the call whole:
+        an invalid call, work too small, or output rows of different positions that overlap."""
+        if (not _nonnegative(qs, positions, first, kvs, heads, kv_heads, dim, out_stride)
+                or operators.bad_attention(heads, kv_heads, dim) or not positions or not heads
+                or positions > 1 and out_stride < heads*dim):
+            return None
+        costs = [first+p+1 for p in range(positions)]
+        parts = self.parallel.parts(3*dim*heads*sum(costs), heads*positions)
+        if parts == 1:
+            return None
+        # Positions cut so that heads x chunks gives every range at least one unit.
+        chunks = _balanced(costs, min(positions, -(-parts//heads)))
+        units = [(head, a, b) for head in range(heads) for a, b in zip(chunks, chunks[1:])]
+        edges = _balanced([sum(costs[a:b]) for _, a, b in units], parts)
+        return [units[a:b] for a, b in zip(edges, edges[1:])]
 
     def attention(self, q, qo, qs, positions, first, kv, ko, vo, kvs, heads, kv_heads, dim,
                   out, oo, out_stride, cancel):
         base = self.base
-        sizes = (qs, positions, first, kvs, heads, kv_heads, dim, out_stride)
-        if (any(type(v) is not int or v < 0 for v in sizes) or operators.bad_attention(heads, kv_heads, dim)
-                or not positions or not heads):
+        ranges = self._units(positions, first, heads, kv_heads, dim, qs, kvs, out_stride)
+        if ranges is None:
             return base.attention(q, qo, qs, positions, first, kv, ko, vo, kvs, heads, kv_heads, dim,
                                   out, oo, out_stride, cancel)
-        costs = [first+p+1 for p in range(positions)]
-        parts = self.parallel.parts(3*dim*heads*sum(costs), heads*positions)
-        if parts == 1:
-            return base.attention(q, qo, qs, positions, first, kv, ko, vo, kvs, heads, kv_heads, dim,
-                                  out, oo, out_stride, cancel)
-        # Positions cut so that heads x chunks gives every range at least one unit.
-        chunks = _balanced(costs, min(positions, -(-parts//heads)))
         group = heads//kv_heads
-        units = [(head, a, b, sum(costs[a:b])) for head in range(heads)
-                 for a, b in zip(chunks, chunks[1:])]
 
-        def call(head, a, b):
-            kh = head//group
-            return base.attention(q, qo+a*qs+head*dim, qs, b-a, first+a, kv, ko+kh*dim, vo+kh*dim,
-                                  kvs, 1, 1, dim, out, oo+a*out_stride+head*dim, out_stride, cancel)
-
-        def task(selected):
+        def task(units):
             def run():
-                for head, a, b, _ in selected:
-                    code = call(head, a, b)
+                for head, a, b in units:
+                    kh = head//group
+                    code = base.attention(q, qo+a*qs+head*dim, qs, b-a, first+a, kv, ko+kh*dim,
+                                          vo+kh*dim, kvs, 1, 1, dim, out, oo+a*out_stride+head*dim,
+                                          out_stride, cancel)
                     if code != operators.OK:
                         return code
                 return operators.OK
             return run
-        edges = _balanced([unit[3] for unit in units], parts)
-        return _first_failure(self.parallel.run([task(units[a:b]) for a, b in zip(edges, edges[1:])]))
+        return self._run([task(units) for units in ranges])
 
 
-class ParallelMath:
-    def __init__(self, parallel, base):
-        self.parallel, self.base, self.name = parallel, base, base.name
-
+class ParallelMath(_Split):
     def __getattr__(self, name):          # linear, fill: the base backend's
         return getattr(self.base, name)
 

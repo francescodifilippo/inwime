@@ -39,7 +39,7 @@ IMPLEMENTATIONS = implementations()
 
 @pytest.fixture(params=THREADS)
 def pool(request):
-    with RowParallel(request.param, min_work=0) as p:
+    with RowParallel(request.param, min_work=0, min_expand=0) as p:
         yield p
 
 
@@ -149,6 +149,75 @@ def test_no_thread_is_still_writing_when_a_failed_call_returns(failure):
         assert y[2:] == array('d', [8.])*6      # the other ranges finished their rows
 
 
+@pytest.mark.parametrize('name', list(IMPLEMENTATIONS))
+def test_overlapping_output_rows_are_never_split(pool, name):
+    """Output strides shorter than the rows of a call make rows of different positions share
+    elements: disjoint rows are no longer disjoint outputs, so the call stays whole (one thread
+    defines the result of such a layout, several would race)."""
+    impl = IMPLEMENTATIONS[name]
+    attention_impl = IMPLEMENTATIONS['native'] if name == 'rows' else impl     # linear only
+    split = pool.operators({'linear': impl, 'attention': attention_impl})
+    rows, columns, positions, ys = 9, 6, 4, 3
+    w, x = gate._values(rows*columns, 111), gate._values(positions*columns, 112)
+
+    def linear(op):
+        y = array('d', [0.])*((positions-1)*ys+rows)
+        return op.linear(w, rows*columns, x, 0, columns, y, 0, ys, positions, columns, 0, ctypes.c_int(0)), y.tobytes()
+    assert linear(split['linear']) == linear(impl)
+    heads, dim, kvs, context = 4, 2, 4, 6
+    q, kv = gate._values(positions*heads*dim, 113), gate._values(2*context*kvs, 114)
+
+    def attention(op):
+        out = array('d', [0.])*((positions-1)*3+heads*dim)
+        return op.attention(q, 0, heads*dim, positions, 2, kv, 0, context*kvs, kvs, heads, 2, dim,
+                            out, 0, 3, ctypes.c_int(0)), out.tobytes()
+    assert attention(split['attention']) == attention(attention_impl)
+
+
+@pytest.mark.skipif(OPS_KERNEL is None, reason='operator kernel not built (make ops-kernel)')
+def test_a_flag_set_while_the_ranges_compute_stops_every_range():
+    """The flag is set by the first range while the others are inside the row kernel: every range
+    stops at its next row segment, the call reports CANCELLED and returns after all of them."""
+    rows, columns, positions, threads = 1600, 2048, 32, 8
+    w, x = gate._values(rows*columns, 121), gate._values(positions*columns, 122)
+    rows_kernel, cancel = operators.NativeRows(OPS_KERNEL), ctypes.c_int(0)
+    started = threading.Barrier(threads)
+
+    class SetsTheFlag(operators.PythonOps):
+        name = 'sets-the-flag'
+
+        def linear(self, w, count, *rest):
+            started.wait()                   # every range has started
+            if rest[-2] == 0:                # the first range (start == 0)
+                time.sleep(0.005)            # the others are now inside the kernel
+                cancel.value = 1
+            return rows_kernel.linear(w, count, *rest)
+    y = array('d', [-1.])*(positions*rows)
+    with RowParallel(threads, min_work=0) as pool:
+        split = pool.operators({'linear': SetsTheFlag()})['linear']
+        assert split.linear(w, rows*columns, x, 0, columns, y, 0, rows, positions, columns, 0,
+                            cancel) == operators.CANCELLED
+    per_range = rows//threads
+    untouched = [k for k in range(1, threads) if y[(k+1)*per_range-1] == -1.]
+    assert untouched, 'no range stopped before its last row'
+
+
+@pytest.mark.skipif(OPS_KERNEL is None or KERNEL is None, reason='native kernels not built')
+def test_repeated_attention_and_expansion_on_many_threads_never_change_a_bit():
+    native = operators.NativeOps(OPS_KERNEL)
+    expected = attention_case(native, 32, 300, heads=14, kv_heads=2, dim=64)
+    base = NativeMath(str(KERNEL))
+    raw, reference = bf16(300001), array('d', [0.])*300001
+    base.expand(memoryview(raw), 300001, reference)
+    with RowParallel(12, min_work=0, min_expand=0) as pool:
+        split, math = pool.operators({'attention': native})['attention'], pool.math(base)
+        for _ in range(20):
+            assert attention_case(split, 32, 300, heads=14, kv_heads=2, dim=64) == expected
+            out = array('d', [0.])*300001
+            math.expand(memoryview(raw), 300001, out)
+            assert out.tobytes() == reference.tobytes()
+
+
 @pytest.mark.skipif(OPS_KERNEL is None, reason='operator kernel not built (make ops-kernel)')
 def test_repeated_runs_on_many_threads_never_change_a_bit():
     """A race test: Qwen2.5-0.5B gate/up rows (a cut tile of 896 columns), 32 positions."""
@@ -163,7 +232,7 @@ def test_repeated_runs_on_many_threads_never_change_a_bit():
                                cancel) == operators.OK
         return y.tobytes()
     expected = run(rows_kernel)
-    with RowParallel(12, min_work=0) as pool:
+    with RowParallel(12, min_work=0, min_expand=0) as pool:
         parallel = pool.operators({'linear': rows_kernel})['linear']
         assert all(run(parallel) == expected for _ in range(40))
 

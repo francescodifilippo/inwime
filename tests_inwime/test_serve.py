@@ -208,15 +208,16 @@ def assert_capacity_enforced(server, active, capacity):
 def session_bytes(checkpoint, tokens, path):
     """The memory plan of the Motore's session over the fixture at that capacity, on that path."""
     from inwime.additive import session_plan
-    from inwime.engine import TILES
+    from inwime.engine import tiles
+    from inwime.parallel import default_threads
     from inwime.qwen2_tied import qwen2_catalog
     from inwime_runtime.llama import llama_plan
     from inwime_runtime.safetensors_source import SafetensorsSource
     catalog = qwen2_catalog(SafetensorsSource(checkpoint))
+    sizes = tiles(path, default_threads())          # the servers of these tests use the default
     if path == 'frozen':
-        return llama_plan(catalog, tokens, *TILES['frozen'], 'sync').total
-    tile, read = TILES['additive']
-    return session_plan(catalog, tokens, tile_elements=tile, read_elements=read).total
+        return llama_plan(catalog, tokens, sizes['tile_elements'], sizes['read_elements'], 'sync').total
+    return session_plan(catalog, tokens, **sizes).total
 
 
 @pytest.mark.parametrize('path', ['additive', 'frozen'])

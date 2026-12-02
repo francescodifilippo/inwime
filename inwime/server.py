@@ -567,6 +567,9 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
             out.write('row parallelism: %d thread%s (linear %s); the results do not depend on it\n'
                       % (coordinatore.threads, 's' if coordinatore.threads > 1 else '',
                          coordinatore.ops['linear'].name))
+            if coordinatore.parallel_gate and not coordinatore.parallel_gate['passed']:
+                out.write(catalog.printable('warning: parallel gate failed (%s): one thread'
+                                            % coordinatore.parallel_gate['detail']) + '\n')
         if plan.slot_bytes:
             out.write('prefix cache: 1 slot, retains %d bytes between requests (the session at capacity)\n'
                       % plan.slot_bytes)

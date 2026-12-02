@@ -160,3 +160,35 @@ def test_the_row_kernel_is_the_linear_of_the_motore_on_this_host():
     assert described['operators']['linear']['implementation'] == operators.NativeRows.name
     assert described['operators']['linear']['passed'] is True
     assert described['rows']['passed'] is True
+
+
+class ThreadDependent(operators.PythonOps):
+    """Correct on the caller's thread, one ulp off on any other: what a race or a per-thread
+    state would look like once the call is split."""
+    name = 'thread-dependent'
+
+    def attention(self, *args):
+        import threading
+        code = super().attention(*args)
+        out, oo = args[12], args[13]
+        if threading.current_thread() is not threading.main_thread():
+            out[oo] = math.nextafter(out[oo], math.inf)
+        return code
+
+
+def test_the_parallel_gate_passes_the_reference_and_sees_a_thread_dependent_operator():
+    from inwime_runtime.math_cpu import ScalarMath
+    reference = {name: operators.PythonOps() for name in operators.NAMES}
+    assert gate.check_parallel(reference, ScalarMath(), 4)['passed'] is True
+    report = gate.check_parallel(reference | {'attention': ThreadDependent()}, ScalarMath(), 4)
+    assert report['passed'] is False and 'attention on 4 threads' in report['detail']
+
+
+@native_only
+def test_the_parallel_gate_passes_the_motore_operators_on_this_host():
+    chosen, _ = gate.evaluate({'INWIME_OPS_KERNEL': str(OPS_KERNEL)})
+    kernel = tinyqwen.kernel_path()
+    from inwime_runtime.math_cpu import NativeMath, ScalarMath
+    backend = NativeMath(str(kernel)) if kernel else ScalarMath()
+    for threads in (2, 3, 8, 12):
+        assert gate.check_parallel(chosen, backend, threads)['passed'] is True, threads

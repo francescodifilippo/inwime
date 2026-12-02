@@ -123,14 +123,14 @@ def test_tied_head_gives_the_bits_of_the_frozen_path_on_the_duplicated_twin(head
                                           (7, 3)])
 @pytest.mark.parametrize('chunks,block', [([5, 1, 1, 1], 2), ([8], 3)])
 def test_row_parallel_prefill_gives_the_bits_of_the_frozen_path(heads, chunks, block, tile, threads, maths):
-    with RowParallel(threads, min_work=0) as parallel:
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel:
         assert (additive_steps(heads['untied'], chunks, block=block, tile=tile, maths=maths, parallel=parallel)
                 == frozen_steps(heads['untied'], chunks, tile=tile))
 
 
 @pytest.mark.parametrize('maths', ROWS, ids='-'.join)
 def test_row_parallel_tied_head_gives_the_bits_of_the_duplicated_twin(heads, maths):
-    with RowParallel(4, min_work=0) as parallel:
+    with RowParallel(4, min_work=0, min_expand=0) as parallel:
         assert (additive_steps(heads['tied'], [5, 1, 1, 1], block=2, tile=262144, maths=maths, parallel=parallel)
                 == frozen_steps(heads['duplicated'], [5, 1, 1, 1], tile=262144))
 
@@ -309,7 +309,7 @@ def test_a_failed_extension_leaves_the_last_published_state_and_the_session_goes
     poisoned = {op: NonfiniteOnce(impl) for op, impl in ops(maths[1]).items()} if maths[1] != 'python' \
         else {op: NonfiniteOnce(operators.PythonOps()) for op in operators.NAMES}
     armed = poisoned['linear']
-    with RowParallel(threads, min_work=0) as parallel, \
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel, \
             session(heads['untied'], maths, backend=backend, ops=poisoned, parallel=parallel) as r:
         with r.prefill(FIRST):
             pass

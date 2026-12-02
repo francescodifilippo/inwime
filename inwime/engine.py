@@ -64,11 +64,18 @@ from .generation import Sampling, TextStream
 # bounds both anyway.
 DEFAULT_CHAT_MAX_TOKENS = 512
 
-TILE_ELEMENTS = READ_ELEMENTS = 262144     # the Percorso congelato's weight tile and read size
-# The Percorso additivo's (#43): a range of a 262144-element tile is too short for the threads
-# (waking one costs tens of microseconds on the certified host); 16 MiB FP64 tile, 4 MiB staging.
-ADDITIVE_TILE_ELEMENTS = ADDITIVE_READ_ELEMENTS = 1 << 21
-TILES = {'frozen': (TILE_ELEMENTS, READ_ELEMENTS), 'additive': (ADDITIVE_TILE_ELEMENTS, ADDITIVE_READ_ELEMENTS)}
+TILE_ELEMENTS = READ_ELEMENTS = 262144     # weight tile and read size of a session on one thread
+# On several threads (#43) the ranges of a 262144-element tile are too short against the cost of
+# waking a thread (tens of microseconds on the certified host): a 16 MiB FP64 tile, 4 MiB staging.
+PARALLEL_TILE_ELEMENTS = PARALLEL_READ_ELEMENTS = 1 << 21
+
+
+def tiles(path, threads):
+    """The weight tile and read size of a session: the larger ones only for the Percorso additivo
+    on several threads, whose buffer budget they are."""
+    if path == 'additive' and threads > 1:
+        return dict(tile_elements=PARALLEL_TILE_ELEMENTS, read_elements=PARALLEL_READ_ELEMENTS)
+    return dict(tile_elements=TILE_ELEMENTS, read_elements=READ_ELEMENTS)
 
 DEFAULT_QUEUE_SIZE = 4            # requests waiting behind the one in progress
 
@@ -138,8 +145,9 @@ class Coordinatore:
         certified default of the Checkpoint, else its context). `reserve_bytes`: application
         memory the capacity plan leaves to transient allocations. `prefix_cache`: False disables the
         reuse of the prefix KV between requests. `threads`: threads of the Percorso additivo's row
-        parallelism (#43; None: `parallel.default_threads()`); they never change a bit of the results,
-        so they are not part of the prefix cache's compatibility key."""
+        parallelism (#43; None: `parallel.default_threads()`), used only if the parallel gate passes
+        on this host at that count, else one thread. They never change a bit of the results; as part
+        of the Percorso computazionale they are in the prefix cache's compatibility key anyway."""
         with Coordinatore._guard:
             if Coordinatore._instance is not None:
                 raise RuntimeError('a Coordinatore already exists in this process')
@@ -149,7 +157,7 @@ class Coordinatore:
         self.max_context, self.reserve_bytes = max_context, reserve_bytes
         self.prefix_cache = prefix_cache
         self.threads = default_threads() if threads is None else valid_threads(threads)
-        self.catalog = self.slot = self.parallel = None
+        self.catalog = self.slot = self.parallel = self.parallel_gate = None
         self._queue_lock = threading.Condition()
         self._waiting = collections.deque()
         self._running = None
@@ -276,10 +284,14 @@ class Coordinatore:
             raise NotServable('%s=%r: expected one of %s' % (PATH_ENV, self.path, ', '.join(PATHS)))
         self.math = math_backend()
         self.ops, self.operators = gate.evaluate()
-        if self.path == 'additive':
-            self.parallel = RowParallel(self.threads)
-        else:
+        if self.path != 'additive':
             self.threads = 1                # the Percorso congelato computes on one thread
+        elif self.threads > 1:
+            self.parallel_gate = gate.check_parallel(self.ops, self.math, self.threads)
+            if self.parallel_gate['passed']:
+                self.parallel = RowParallel(self.threads)
+            else:
+                self.threads = 1            # the rollback of ADR 0001: the previous path
         self.tied = config.get('tie_word_embeddings') is True
         self.reuses = bool(self.prefix_cache) and self.path == 'additive'
         try:
@@ -343,7 +355,7 @@ class Coordinatore:
                                      'special_tokens_map.json', 'added_tokens.json')),
                 ('configuration', digest('config.json'), adapter.spec),
                 ('path', self.path, self.math.name, tuple(sorted((n, o.name) for n, o in self.ops.items())),
-                 *TILES[self.path]),
+                 self.threads, tuple(sorted(tiles(self.path, self.threads).items()))),
                 ('kv', self._plan(adapter, self.context).arrays['kv']))     # arena, element count, type
 
     def _unchanged(self, runtime):
@@ -360,21 +372,21 @@ class Coordinatore:
 
     def _plan(self, adapter, tokens):
         """The memory plan of a session of `tokens` positions on the active Percorso computazionale."""
+        sizes = tiles(self.path, self.threads)
         if self.path == 'frozen':
-            return llama_plan(adapter, tokens, *TILES['frozen'], 'sync')
-        tile, read = TILES['additive']
-        return session_plan(adapter, tokens, tile_elements=tile, read_elements=read)
+            return llama_plan(adapter, tokens, sizes['tile_elements'], sizes['read_elements'], 'sync')
+        return session_plan(adapter, tokens, **sizes)
 
     def _session(self, positions, integrity):
         # An imported directory is read again for each session, as `Qwen2Runtime` does.
         adapter = (self.catalog if self.catalog is not None
                    else qwen2_catalog(SafetensorsSource(self.directory)))
-        tiles = dict(zip(('tile_elements', 'read_elements'), TILES[self.path]))
+        sizes = tiles(self.path, self.threads)
         if self.path == 'frozen':
             return CatalogQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
-                                       **tiles)
+                                       **sizes)
         return AdditiveQwen2Runtime(adapter, positions, integrity=integrity, math_backend=self.math,
-                                    ops=self.ops, parallel=self.parallel, **tiles)
+                                    ops=self.ops, parallel=self.parallel, **sizes)
 
     # -- requests -----------------------------------------------------------------------------
     #
