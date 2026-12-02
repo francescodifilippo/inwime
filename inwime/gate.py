@@ -19,6 +19,7 @@ from array import array
 import ctypes
 
 from . import ops as operators
+from .kernel import _fixture as kernel_fixture
 
 EDGES = (0., -0., 5e-324, -5e-324, 2.2250738585072014e-308, -1e-300, 1e-160, 1., -1., .5,
          3.0000000000000004, -7.25)
@@ -45,6 +46,23 @@ def _linear(impl, scale=1., cancel=0):
     single = array('d', [0.])*rows
     codes.append(impl.linear(w, rows*columns, x, 3, xs, single, 0, 1, 1, columns, 0, flag))
     return codes, (y, single)
+
+
+def _linear_block(impl, positions, overflow=False):
+    """A block of positions, as the row kernel interleaves them (groups of 8, 4, then 1), on a tile
+    cut mid-row. With `overflow`, only positions 3, 11, 16 overflow: the first one in the middle of
+    a group, so a kernel that writes more of the group than the reference before stopping differs."""
+    rows, columns, xs, ys = 6, 23, 25, 9
+    w = _values(rows*columns, 13, 1e307 if overflow else 1.)
+    x = _values(positions*xs, 14)
+    if overflow:
+        for p in range(positions):
+            if p not in (3, 11, 16):
+                x[p*xs:(p+1)*xs] = array('d', [v*1e-9 for v in x[p*xs:(p+1)*xs]])
+    y, flag, cut = array('d', [-2.5])*(positions*ys), ctypes.c_int(0), 2*columns+5
+    codes = [impl.linear(w[:cut], cut, x, 1, xs, y, 2, ys, positions, columns, 0, flag),
+             impl.linear(w[cut:], rows*columns-cut, x, 1, xs, y, 2, ys, positions, columns, cut, flag)]
+    return codes, (y,)
 
 
 def _rms(impl, scale, width=80):
@@ -114,7 +132,9 @@ def _invalid(impl, name):
 
 CASES = {
     'linear': {'tiles cutting rows': _linear, 'overflow': lambda i: _linear(i, 1e300),
-               'cancelled': lambda i: _linear(i, cancel=1), 'invalid': lambda i: _invalid(i, 'linear')},
+               'cancelled': lambda i: _linear(i, cancel=1), 'invalid': lambda i: _invalid(i, 'linear'),
+               'block of 19': lambda i: _linear_block(i, 19), 'block of 13': lambda i: _linear_block(i, 13),
+               'overflow mid-group': lambda i: _linear_block(i, 19, overflow=True)},
     'rms_denominators': {'unit': lambda i: _rms(i, 1.), 'odd width': lambda i: _rms(i, 1., 83), 'eps scale': lambda i: _rms(i, 1e-3),
                          'overflow': lambda i: _rms(i, 1e200), 'zeros': _rms_zero,
                          'invalid': lambda i: _invalid(i, 'rms_denominators')},
@@ -139,22 +159,24 @@ def _outcome(case, impl):
     return codes, tuple(o.tobytes() for o in outputs)
 
 
+def check_operator(name, candidate, reference=None):
+    """One operator: passed, and the first case that differs."""
+    reference = reference or operators.PythonOps()
+    failed = None
+    for title, case in CASES[name].items():
+        expected, actual = _outcome(case, reference), _outcome(case, candidate)
+        if isinstance(expected, str):
+            raise RuntimeError('the reference %s failed its own case %r: %s' % (name, title, expected))
+        if actual != expected:
+            failed = '%s: %s' % (title, actual if isinstance(actual, str) else 'differs from the Python reference')
+            break
+    return dict(passed=failed is None, cases=len(CASES[name]),
+                detail=failed or 'bit-identical to the Python reference on %d cases' % len(CASES[name]))
+
+
 def check(candidate, reference=None):
     """Per operator: passed, and the first case that differs."""
-    reference = reference or operators.PythonOps()
-    report = {}
-    for name in operators.NAMES:
-        failed = None
-        for title, case in CASES[name].items():
-            expected, actual = _outcome(case, reference), _outcome(case, candidate)
-            if isinstance(expected, str):
-                raise RuntimeError('the reference %s failed its own case %r: %s' % (name, title, expected))
-            if actual != expected:
-                failed = '%s: %s' % (title, actual if isinstance(actual, str) else 'differs from the Python reference')
-                break
-        report[name] = dict(passed=failed is None, cases=len(CASES[name]),
-                            detail=failed or 'bit-identical to the Python reference on %d cases' % len(CASES[name]))
-    return report
+    return {name: check_operator(name, candidate, reference) for name in operators.NAMES}
 
 
 def select(candidate, reference=None):
@@ -185,14 +207,72 @@ def evaluate(env=None):
         return chosen, dict(out, status='fail', detail=detail,
                             operators=described(lambda n: None, lambda n: detail))
     chosen, report = select(native, reference)
+    # The row kernel (#43) replaces the operator `linear` where it passes the same cases.
+    try:
+        rows = operators.NativeRows(path)
+    except (OSError, AttributeError) as error:
+        out['rows'] = dict(passed=False, detail='row kernel not loadable: %s: %s' % (type(error).__name__, error))
+    else:
+        out['rows'] = check_operator('linear', rows, reference)
+        if out['rows']['passed']:
+            chosen['linear'] = rows
+            report['linear'] = dict(report['linear'], detail='row kernel: '+out['rows']['detail'])
     failed = [name for name in operators.NAMES if not report[name]['passed']]
-    out.update(native=any(chosen[n] is native for n in operators.NAMES),
-               status='fail' if failed else 'ok',
-               detail=('operators not equivalent, Python reference used: ' + ', '.join(failed)) if failed
-               else 'every operator bit-identical to its Python reference',
-               operators=described(lambda n: report[n]['passed'], lambda n: report[n]['detail']))
+    if failed:
+        status, detail = 'fail', 'operators not equivalent, Python reference used: ' + ', '.join(failed)
+    else:
+        status, detail = 'ok', 'every operator bit-identical to its Python reference'
+    rows_report = out['rows']
+    if 'cases' in rows_report and not rows_report['passed']:      # a build defect: it differs
+        status = 'fail'
+        detail += '; row kernel not equivalent, operator linear used: ' + rows_report['detail']
+    elif not rows_report['passed']:                                # an older library without it
+        status = 'warn' if status == 'ok' else status
+        detail += '; %s, operator linear used' % rows_report['detail']
+    out.update(native=any(chosen[n] is not reference for n in operators.NAMES), status=status,
+               detail=detail, operators=described(lambda n: report[n]['passed'], lambda n: report[n]['detail']))
     return chosen, out
 
 
 def describe(env=None):
     return evaluate(env)[1]
+
+
+def _expansion(backend):
+    raw, _ = kernel_fixture(rows=17, columns=61)
+    out = array('d', [0.])*(17*61+3)
+    backend.expand(memoryview(raw), 17*61, out, 3)
+    return out.tobytes()
+
+
+def check_parallel(ops, math_backend, threads):
+    """Row parallelism (#43) on this host at `threads`: `linear`, `attention` and the BF16
+    expansion, split as far as their rows allow, against the same implementations on one call.
+
+    Every case of `linear` and `attention` must give the status of one call and, when that call
+    succeeds, the same bytes (after an error a split call's other ranges go on, so only the
+    status is compared). Run when the Motore loads, before it uses the threads; a failure leaves
+    the Motore on one thread."""
+    from .parallel import RowParallel
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel:
+        split = parallel.operators(ops)
+        for name in ('linear', 'attention'):
+            for title, case in CASES[name].items():
+                expected, actual = _outcome(case, ops[name]), _outcome(case, split[name])
+                if isinstance(expected, tuple) and any(code != operators.OK for code in expected[0]):
+                    same = isinstance(actual, tuple) and actual[0] == expected[0]
+                else:
+                    same = actual == expected
+                if not same:
+                    return dict(passed=False, threads=threads,
+                                detail='%s on %d threads, %s: differs from one call' % (name, threads, title))
+        if math_backend is not None:
+            try:
+                same = _expansion(parallel.math(math_backend)) == _expansion(math_backend)
+            except Exception:              # an implementation that raises is not equivalent
+                same = False
+            if not same:
+                return dict(passed=False, threads=threads,
+                            detail='BF16 expansion on %d threads differs from one call' % threads)
+    return dict(passed=True, threads=threads,
+                detail='linear, attention and BF16 expansion on %d threads bit-identical to one call' % threads)

@@ -86,7 +86,7 @@ def test_the_native_operators_pass_the_gate_on_this_host():
     described = gate.describe({'INWIME_OPS_KERNEL': str(OPS_KERNEL)})
     assert described['status'] == 'ok', described
     assert all(o['passed'] and o['implementation'] == operators.NativeOps.name
-               for o in described['operators'].values())
+               for name, o in described['operators'].items() if name != 'linear')
 
 
 @pytest.mark.parametrize('implementation', ['python'] + (['native'] if OPS_KERNEL else []))
@@ -113,3 +113,82 @@ def test_native_arenas_are_checked_before_the_call():
     with pytest.raises(ValueError):            # a read-only arena
         native.add(memoryview(y).toreadonly(), 0, 1, x, 0, 1, 1, 1)
     assert native.rope(array('d', [1.]*3), 0, 3, 1, 0, 1, 3, 1e4) == operators.INVALID   # odd dim
+
+
+class GroupedWrites(operators.PythonOps):
+    """A plausible row kernel: computes 8 positions per pass in the frozen order, but writes the
+    whole group before it checks for a nonfinite row, so after an overflow it has written more."""
+    name = 'grouped-writes'
+
+    def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
+        if not columns:
+            return operators.INVALID
+        row, column = divmod(start, columns)
+        i = 0
+        while i < count:
+            if cancel.value:
+                return operators.CANCELLED
+            number = min(columns-column, count-i)
+            for first in range(0, positions, 8):
+                group = range(first, min(first+8, positions))
+                totals = []
+                for p in group:
+                    total = y[yo+p*ys+row] if column else 0.
+                    for j in range(number):
+                        total += w[i+j]*x[xo+p*xs+column+j]
+                    totals.append(total)
+                for p, total in zip(group, totals):
+                    y[yo+p*ys+row] = total
+                if column+number == columns and not all(map(math.isfinite, totals)):
+                    return operators.NONFINITE
+            i += number
+            column += number
+            if column == columns:
+                row, column = row+1, 0
+        return operators.OK
+
+
+def test_the_gate_sees_a_row_kernel_that_writes_past_an_overflow():
+    _, report = gate.select(GroupedWrites())
+    assert report['linear']['passed'] is False
+
+
+@native_only
+def test_the_row_kernel_is_the_linear_of_the_motore_on_this_host():
+    described = gate.describe({'INWIME_OPS_KERNEL': str(OPS_KERNEL)})
+    assert described['status'] == 'ok', described
+    assert described['operators']['linear']['implementation'] == operators.NativeRows.name
+    assert described['operators']['linear']['passed'] is True
+    assert described['rows']['passed'] is True
+
+
+class ThreadDependent(operators.PythonOps):
+    """Correct on the caller's thread, one ulp off on any other: what a race or a per-thread
+    state would look like once the call is split."""
+    name = 'thread-dependent'
+
+    def attention(self, *args):
+        import threading
+        code = super().attention(*args)
+        out, oo = args[12], args[13]
+        if threading.current_thread() is not threading.main_thread():
+            out[oo] = math.nextafter(out[oo], math.inf)
+        return code
+
+
+def test_the_parallel_gate_passes_the_reference_and_sees_a_thread_dependent_operator():
+    from inwime_runtime.math_cpu import ScalarMath
+    reference = {name: operators.PythonOps() for name in operators.NAMES}
+    assert gate.check_parallel(reference, ScalarMath(), 4)['passed'] is True
+    report = gate.check_parallel(reference | {'attention': ThreadDependent()}, ScalarMath(), 4)
+    assert report['passed'] is False and 'attention on 4 threads' in report['detail']
+
+
+@native_only
+def test_the_parallel_gate_passes_the_motore_operators_on_this_host():
+    chosen, _ = gate.evaluate({'INWIME_OPS_KERNEL': str(OPS_KERNEL)})
+    kernel = tinyqwen.kernel_path()
+    from inwime_runtime.math_cpu import NativeMath, ScalarMath
+    backend = NativeMath(str(kernel)) if kernel else ScalarMath()
+    for threads in (2, 3, 8, 12):
+        assert gate.check_parallel(chosen, backend, threads)['passed'] is True, threads

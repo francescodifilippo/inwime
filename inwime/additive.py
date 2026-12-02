@@ -28,7 +28,9 @@ next call overwrites it.
 
 Weight I/O, leases and memory reservations stay with the frozen Gestore delle regioni
 (`core.Coordinator`), unchanged; BF16 expansion is its `math_backend` (the pinned kernel or the
-Python reference). Cancellation: the runtime checks `cancel_event` before every weight read, every
+Python reference). With a `RowParallel` (#43) `linear`, `attention` and the expansion run on
+several threads, over disjoint output rows, with the bits of one thread (`inwime.parallel`); the
+Gestore delle regioni and everything else stay on the session's thread. Cancellation: the runtime checks `cancel_event` before every weight read, every
 layer and every operator call; `linear` and `attention` also read the flag of a `CancelSignal`
 inside the native loops (frequency in `inwime.ops`).
 """
@@ -144,9 +146,12 @@ class AdditiveQwen2Runtime:
     """One bounded session over a Qwen2 catalog (tied or untied head) and its single KV bank."""
 
     def __init__(self, catalog, capacity, *, integrity, math_backend, ops=None, block=DEFAULT_BLOCK,
-                 all_logits=False, tile_elements=262144, read_elements=262144, backend=None):
+                 all_logits=False, tile_elements=262144, read_elements=262144, backend=None,
+                 parallel=None):
         """`ops`: operator name -> implementation (`inwime.ops`); None: the Python reference for all.
-        `backend`: the file backend of the Gestore delle regioni (None: its own)."""
+        `backend`: the file backend of the Gestore delle regioni (None: its own).
+        `parallel`: a `parallel.RowParallel` that splits `linear`, `attention` and the BF16
+        expansion into row ranges on its threads (#43); None: one thread. Owned by the caller."""
         self.catalog = catalog
         self.spec, self.capacity = catalog.spec, capacity
         self.block = session_block(capacity, block)
@@ -155,6 +160,10 @@ class AdditiveQwen2Runtime:
                                  tile_elements=tile_elements, read_elements=read_elements)
         reference = operators.PythonOps()
         self.ops = {name: reference for name in operators.NAMES} | dict(ops or {})
+        self.threads = parallel.threads if parallel is not None else 1
+        if parallel is not None:
+            self.ops = parallel.operators(self.ops)
+            math_backend = parallel.math(math_backend) if math_backend is not None else None
         self.math_backend = math_backend
         self.control = Coordinator(catalog, self.plan, None, backend, integrity=integrity,
                                    math_backend=math_backend)
@@ -368,7 +377,7 @@ class AdditiveQwen2Runtime:
 
     def stats(self):
         return self.control.stats() | {
-            'session_length': self.length, 'block_positions': self.block,
+            'session_length': self.length, 'block_positions': self.block, 'threads': self.threads,
             'math_backend': self.math_backend.name if self.math_backend else 'python-fp64-original',
             'operators': {name: self.ops[name].name for name in operators.NAMES}}
 

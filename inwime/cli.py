@@ -5,7 +5,7 @@ import math
 import os
 import sys
 
-from . import __version__, catalog, doctor, installer, registry, server, storage
+from . import __version__, catalog, doctor, installer, parallel, registry, server, storage
 
 
 def build_parser():
@@ -83,6 +83,9 @@ def build_parser():
                    help='upper limit of the context capacity; the capacity plan may lower it to what the '
                    'memory allows (default: 16384 for the certified Qwen2.5-0.5B-Instruct, 8192 for '
                    'Qwen2.5-7B-Instruct, else the model context)')
+    v.add_argument('--threads', type=int, default=None, metavar='N',
+                   help='threads of the row-parallel kernels of the Percorso additivo (default: the usable '
+                        'CPUs, at most %d); the results are the same bits for every N' % parallel.MAX_DEFAULT_THREADS)
     v.add_argument('--no-prefix-cache', action='store_true',
                    help='never reuse the prefix KV of a previous request (default: one slot, reused only '
                    'under the same API key and only for exactly matching tokens)')
@@ -105,6 +108,8 @@ def serve_main(parser, args):
         parser.error('--shutdown-grace-seconds must be a non-negative number of seconds')
     if args.max_context is not None and args.max_context < 1:
         parser.error('--max-context must be a positive number of tokens')
+    if args.threads is not None and args.threads < 1:
+        parser.error('--threads must be a positive number of threads')
     if not 0 <= args.memory_reserve_mib < math.inf:
         parser.error('--memory-reserve-mib must be a non-negative number')
     try:
@@ -114,7 +119,7 @@ def serve_main(parser, args):
                             shutdown_grace_seconds=args.shutdown_grace_seconds,
                             max_context=args.max_context,
                             reserve_bytes=int(args.memory_reserve_mib*2**20),
-                            prefix_cache=not args.no_prefix_cache)
+                            prefix_cache=not args.no_prefix_cache, threads=args.threads)
     except server.ServeError as error:
         sys.stderr.write('inwime: %s\n' % catalog.printable(error))
         return error.exit_status

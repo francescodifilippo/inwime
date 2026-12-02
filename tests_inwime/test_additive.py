@@ -11,6 +11,7 @@ import pytest
 import tinyqwen
 from inwime import ops as operators
 from inwime.additive import AdditiveQwen2Runtime
+from inwime.parallel import RowParallel
 from inwime.qwen2_tied import qwen2_catalog
 from inwime_runtime.math_cpu import NativeMath, ScalarMath
 from inwime_runtime.qwen2 import Qwen2Runtime
@@ -24,6 +25,8 @@ OPS_KERNEL = operators.locate({}) or next(
     (p for p in [tinyqwen.TOOLS.parent/'build'/'libinwime_ops.so'] if p.is_file()), None)
 # (BF16 expansion, operators): the Python reference, and the native kernels of the Motore.
 MATHS = [('python', 'python')] + ([('native', 'native')] if KERNEL and OPS_KERNEL else [])
+# The Motore's native configuration since #43: the row kernel as `linear`, the operators otherwise.
+ROWS = MATHS + ([('native', 'rows')] if KERNEL and OPS_KERNEL else [])
 
 
 def expand(name):
@@ -34,7 +37,10 @@ def ops(name):
     if name == 'python':
         return None
     native = operators.NativeOps(OPS_KERNEL)
-    return {op: native for op in operators.NAMES}
+    chosen = {op: native for op in operators.NAMES}
+    if name == 'rows':
+        chosen['linear'] = operators.NativeRows(OPS_KERNEL)
+    return chosen
 
 
 @pytest.fixture(scope='module')
@@ -74,12 +80,12 @@ def frozen_steps(directory, chunks, tile=7):
     return steps
 
 
-def additive_steps(directory, chunks, *, block, tile=7, maths=('python', 'python')):
+def additive_steps(directory, chunks, *, block, tile=7, maths=('python', 'python'), parallel=None):
     steps, start = [], 0
     catalog = qwen2_catalog(SafetensorsSource(directory))
     with AdditiveQwen2Runtime(catalog, len(SEQUENCE), block=block, all_logits=True, integrity='full',
                               math_backend=expand(maths[0]), ops=ops(maths[1]), tile_elements=tile,
-                              read_elements=tile) as r:
+                              read_elements=tile, parallel=parallel) as r:
         vocab = r.spec.vocab
         for size in chunks:
             trace = Trace()
@@ -107,6 +113,26 @@ def test_block_prefill_gives_the_bits_of_the_frozen_path(heads, chunks, block, t
 def test_tied_head_gives_the_bits_of_the_frozen_path_on_the_duplicated_twin(heads, chunks, block, maths):
     assert (additive_steps(heads['tied'], chunks, block=block, maths=maths)
             == frozen_steps(heads['duplicated'], chunks))
+
+
+# Row parallelism (#43): whatever the number of threads, the bits of the frozen path. min_work=0
+# splits even the tiny fixture's calls, down to one row (or one head and position) per range.
+# Tiles of 7 elements dispatch thousands of calls: one thread count is enough for them.
+@pytest.mark.parametrize('maths', ROWS, ids='-'.join)
+@pytest.mark.parametrize('tile,threads', [(262144, 1), (262144, 2), (262144, 3), (262144, 4), (262144, 8),
+                                          (7, 3)])
+@pytest.mark.parametrize('chunks,block', [([5, 1, 1, 1], 2), ([8], 3)])
+def test_row_parallel_prefill_gives_the_bits_of_the_frozen_path(heads, chunks, block, tile, threads, maths):
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel:
+        assert (additive_steps(heads['untied'], chunks, block=block, tile=tile, maths=maths, parallel=parallel)
+                == frozen_steps(heads['untied'], chunks, tile=tile))
+
+
+@pytest.mark.parametrize('maths', ROWS, ids='-'.join)
+def test_row_parallel_tied_head_gives_the_bits_of_the_duplicated_twin(heads, maths):
+    with RowParallel(4, min_work=0, min_expand=0) as parallel:
+        assert (additive_steps(heads['tied'], [5, 1, 1, 1], block=2, tile=262144, maths=maths, parallel=parallel)
+                == frozen_steps(heads['duplicated'], [5, 1, 1, 1], tile=262144))
 
 
 def plan(directory, capacity, block):
@@ -266,12 +292,13 @@ def cancel(signal, flag_only):
     return action
 
 
-@pytest.mark.parametrize('maths', MATHS, ids='-'.join)
+@pytest.mark.parametrize('maths', ROWS, ids='-'.join)
 @pytest.mark.parametrize('scenario', ['cancel-event', 'cancel-operator-flag', 'io-error',
                                       'computational-error'])
 @pytest.mark.parametrize('diverging', [False, True], ids=['extension', 'divergence'])
+@pytest.mark.parametrize('threads', [1, 4])
 def test_a_failed_extension_leaves_the_last_published_state_and_the_session_goes_on(
-        heads, maths, scenario, diverging):
+        heads, maths, scenario, diverging, threads):
     """Cancellation, I/O error and computational error, during an exact extension or after the
     truncation of a diverging prefix; then the session is reused (ADR 0001, six scenarios).
     The failure strikes in the second block of the call, after the first has written KV rows past
@@ -279,10 +306,11 @@ def test_a_failed_extension_leaves_the_last_published_state_and_the_session_goes
     from concurrent.futures import CancelledError
     from inwime.additive import CancelSignal
     backend = FailingBackend()
-    poisoned = NonfiniteOnce(operators.PythonOps() if maths[1] == 'python'
-                             else operators.NativeOps(OPS_KERNEL))
-    with session(heads['untied'], maths, backend=backend,
-                 ops={op: poisoned for op in operators.NAMES}) as r:
+    poisoned = {op: NonfiniteOnce(impl) for op, impl in ops(maths[1]).items()} if maths[1] != 'python' \
+        else {op: NonfiniteOnce(operators.PythonOps()) for op in operators.NAMES}
+    armed = poisoned['linear']
+    with RowParallel(threads, min_work=0, min_expand=0) as parallel, \
+            session(heads['untied'], maths, backend=backend, ops=poisoned, parallel=parallel) as r:
         with r.prefill(FIRST):
             pass
         target = DIVERGING if diverging else FIRST+[12, 2, 9, 4]
@@ -292,7 +320,7 @@ def test_a_failed_extension_leaves_the_last_published_state_and_the_session_goes
             'cancel-event': (cancel(signal, False), CancelledError),
             'cancel-operator-flag': (cancel(signal, True), CancelledError),
             'io-error': (lambda: setattr(backend, 'armed', True), OSError),
-            'computational-error': (lambda: setattr(poisoned, 'armed', True), ArithmeticError),
+            'computational-error': (lambda: setattr(armed, 'armed', True), ArithmeticError),
         }[scenario]
         with pytest.raises(error):
             r.extend_to(target, cancel_event=signal, trace=At(1, common+1, action))

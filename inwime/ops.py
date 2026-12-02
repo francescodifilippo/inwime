@@ -34,6 +34,7 @@ from .kernel import find_library
 OK, NONFINITE, CANCELLED, INVALID = 0, 1, 2, 3
 NAMES = ('linear', 'rms_denominators', 'rms_scale', 'add', 'rope', 'attention', 'silu_mul')
 ABI_VERSION = 1            # INWIME_OPS_ABI_VERSION of native/inwime_ops.h
+ROWS_ABI_VERSION = 1       # INWIME_ROWS_ABI_VERSION of native/inwime_rows.h
 ENV = 'INWIME_OPS_KERNEL'  # explicit library path, or 'off' to force the Python reference
 
 
@@ -209,14 +210,8 @@ class NativeOps:
             raise ValueError('operator dimensions must be nonnegative integers')
 
     def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
-        self._sizes(count, xs, ys, positions, columns, start)
-        if not columns or not count or not positions:
-            return INVALID if not columns else OK
-        last_row = (start+count-1)//columns
-        return self.kernels['linear'](
-            self._arena(w, 0, count), count, self._arena(x, xo, _rows(positions, xs, columns)), xs,
-            self._arena(y, yo, _rows(positions, ys, last_row+1)), ys, positions, columns, start,
-            ctypes.byref(cancel))
+        return _linear(self.kernels['linear'], w, count, x, xo, xs, y, yo, ys, positions, columns,
+                       start, cancel)
 
     def rms_denominators(self, x, xo, xs, positions, width, eps, out):
         self._sizes(xs, positions, width)
@@ -270,6 +265,40 @@ class NativeOps:
         if not count:
             return OK
         return self.kernels['silu_mul'](self._arena(gate, 0, count), self._arena(up, 0, count), count)
+
+
+def _linear(kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
+    """A native `linear` call (operator or row kernel), its arenas checked first."""
+    NativeOps._sizes(count, xs, ys, positions, columns, start)
+    if not columns or not count or not positions:
+        return INVALID if not columns else OK
+    last_row, arena = (start+count-1)//columns, NativeOps._arena
+    return kernel(
+        arena(w, 0, count), count, arena(x, xo, _rows(positions, xs, columns)), xs,
+        arena(y, yo, _rows(positions, ys, last_row+1)), ys, positions, columns, start,
+        ctypes.byref(cancel))
+
+
+class NativeRows:
+    """The row kernel of `native/inwime_rows.c` (#43): `linear` only, with the contract and the
+    bytes of the reference, computing several positions per pass on independent accumulators.
+    It is in the operator library; an older library without it leaves `NativeOps.linear`."""
+    name = 'c-fp64-rows'
+
+    def __init__(self, library):
+        self.path = str(library)
+        lib = self.library = ctypes.CDLL(self.path)
+        lib.inwime_rows_abi_version.argtypes, lib.inwime_rows_abi_version.restype = [], ctypes.c_int
+        if lib.inwime_rows_abi_version() != ROWS_ABI_VERSION:
+            raise OSError('row kernel ABI %d, expected %d' % (lib.inwime_rows_abi_version(), ROWS_ABI_VERSION))
+        size, pointer = ctypes.c_size_t, ctypes.c_void_p
+        self.kernel = lib.inwime_rows_linear
+        self.kernel.argtypes = [pointer, size, pointer, size, pointer, size, size, size, size,
+                                ctypes.POINTER(ctypes.c_int)]
+        self.kernel.restype = ctypes.c_int
+
+    def linear(self, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel):
+        return _linear(self.kernel, w, count, x, xo, xs, y, yo, ys, positions, columns, start, cancel)
 
 
 def locate(env=None):
