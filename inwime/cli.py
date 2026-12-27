@@ -59,6 +59,8 @@ def build_parser():
                    'REPO alone if one revision is installed')
     v = commands.add_parser('serve', help='OpenAI-compatible HTTP API over the active model (loopback only by '
                             'default, bearer API key required)')
+    v.add_argument('--iris', action='store_true',
+                   help='enable local telemetry and print a private read-only dashboard link (loopback only)')
     v.add_argument('--host', default=server.DEFAULT_HOST,
                    help='address to listen on (default: %s); a non-loopback address also needs '
                    '--allow-non-loopback' % server.DEFAULT_HOST)
@@ -119,7 +121,7 @@ def serve_main(parser, args):
                             shutdown_grace_seconds=args.shutdown_grace_seconds,
                             max_context=args.max_context,
                             reserve_bytes=int(args.memory_reserve_mib*2**20),
-                            prefix_cache=not args.no_prefix_cache, threads=args.threads)
+                            prefix_cache=not args.no_prefix_cache, threads=args.threads, iris=args.iris)
     except server.ServeError as error:
         sys.stderr.write('inwime: %s\n' % catalog.printable(error))
         return error.exit_status

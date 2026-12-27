@@ -97,6 +97,20 @@ Codici di uscita aggiuntivi:
 
 `doctor` e `list` non contattano mai il Hub e non scaricano nulla.
 
+### Telemetria locale con Iris
+
+Con un modello attivo, avvia `inwime serve --iris` e apri il link privato stampato nel terminale. Iris è facoltativo e richiede un indirizzo di loopback anche con `--allow-non-loopback`. Il link consente di leggere le metriche di tutti i contesti del processo. Custodisci anche i log del terminale. Per ricaricare la pagina riapri il link completo. La credenziale di lettura cambia a ogni avvio ed è separata dalla chiave API.
+
+Il pannello interroga `GET /iris/data` ogni secondo. Mantiene in RAM 120 campioni del processo e le ultime 32 generazioni terminate. **Pausa** ferma gli aggiornamenti della pagina. **Esporta JSON** salva manualmente i dati visualizzati nello schema `inwime-iris/1`. Iris non invia dati a servizi esterni e omette testo, ID dei token, percorsi locali, credenziali e identificativi del modello. Il campo `prompt` è il numero di token in ingresso.
+
+- **Primo token** misura il tempo dall'avvio della generazione sul worker alla prima scelta. La coda è separata. Il tempo percepito dal client comprende anche preparazione e rete.
+- **Decodifica** divide i token dopo il primo per il tempo fra prima e ultima scelta. Un solo token dà un valore indeterminato. Il grafico Token include i periodi di inattività.
+- **CPU** misura i core equivalenti usati dal processo. **RSS** e picco provengono da `/proc/self/status`. Le dimensioni della sessione e della KV sono stime del piano di memoria.
+- **Disco** misura la variazione di `read_bytes` in `/proc/self/io` per secondo. Le letture dalla cache possono dare zero. I byte dei pesi richiesti e letti dal backend sono contatori separati. La verifica iniziale di integrità ha un proprio contatore.
+- **Tempi del motore** separa la sovrapposizione fra calcolo e lettura. Attesa ed espansione possono sovrapporsi ad altre attività e sono riportate a parte. I totali riguardano le generazioni avviate sul worker. I rifiuti HTTP e le cancellazioni prima dell'esecuzione sono esclusi.
+
+Questa versione osserva un processo CPU su Linux o WSL2. Un trattino indica un dato assente. [Licenze dei componenti e criteri per il riuso](docs/LICENZE_RIUSO.md).
+
 ### API HTTP (`inwime serve`)
 
 ```sh

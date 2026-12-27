@@ -42,6 +42,7 @@ import hashlib
 import os
 import secrets
 import threading
+import time
 from pathlib import Path
 
 from inwime_runtime.core import CheckpointError, Coordinator, signature
@@ -153,6 +154,7 @@ class Coordinatore:
                 raise RuntimeError('a Coordinatore already exists in this process')
             Coordinatore._instance = self
         self.model_id, self.directory, self.manifest = model_id, Path(directory), manifest
+        self.iris = None
         self.queue_size = queue_size
         self.max_context, self.reserve_bytes = max_context, reserve_bytes
         self.prefix_cache = prefix_cache
@@ -215,6 +217,10 @@ class Coordinatore:
         server is stopping. Advisory: `generate` checks again when it admits the prepared request."""
         with self._queue_lock:
             self._refuse(self.queue_size)
+
+    def waiting_count(self):
+        with self._queue_lock:
+            return len(self._waiting)
 
     def _admit(self, job, limit=None):
         """Queue `job`; with `limit`, refuse it when that many jobs already wait behind a running one."""
@@ -436,10 +442,10 @@ class Coordinatore:
         result. `emit(text)` is called on the worker with each piece of text as it becomes final.
         Raises EngineError 429 when the queue is full."""
         job = Job(self._generate, prepared, emit)
-        job.args += (job.cancel_event,)
+        job.args += (job.cancel_event, time.monotonic_ns() if self.iris else None)
         return self._admit(job, self.queue_size)
 
-    def _generate(self, prepared, emit, cancel_event):
+    def _generate(self, prepared, emit, cancel_event, queued=None):
         """Prefill the prompt ids, then choose and decode tokens until `max_tokens` tokens, an EOS
         token (counted, without text) or a stop sequence (its token counted, its text dropped).
 
@@ -448,6 +454,9 @@ class Coordinatore:
         and its session is closed, or back in the prefix slot with its last published state, before
         the worker takes the next job."""
         try:
+            if queued is not None:
+                with self.iris.observe(queued, len(prepared.ids)):
+                    return self._compute(prepared, emit, cancel_event)
             return self._compute(prepared, emit, cancel_event)
         except CancelledError as error:
             raise shutting_down() from error
@@ -475,7 +484,7 @@ class Coordinatore:
         text = TextStream(prepared.decode, sampling.stop)
         emit = emit or (lambda delta: None)
         generated = []
-        with owned:
+        with owned, (self.iris.weights(runtime.control) if self.iris else contextlib.nullcontext()):
             if not self._unchanged(runtime):
                 # Same device, inode, size and times as the files hashed at start-up, or no inference.
                 if reuse:
@@ -494,6 +503,8 @@ class Coordinatore:
                 chosen = sampling.choose(logits[len(logits)-vocab:], ids)
             while True:
                 generated.append(chosen)
+                if self.iris:
+                    self.iris.token(reused)
                 if chosen in self.tokenizer.eos:
                     break
                 delta = text.push(chosen)

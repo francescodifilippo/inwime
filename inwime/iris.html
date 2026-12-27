@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Iris · InWiMe</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#152842;font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102541;color:white}nav,main{max-width:1220px;margin:auto;padding:0 32px}
+nav,.row,.actions,.brand,button,.pill{display:flex;align-items:center;gap:12px}nav,.row{justify-content:space-between}
+nav{height:68px}.brand{font-size:21px;font-weight:650;letter-spacing:-.7px}.brand b{font-weight:400;border-left:1px solid #53667c;padding-left:14px;font-size:17px;color:#c7d7e9}
+button{color:inherit;background:transparent;border:1px solid #4d617a;border-radius:8px;cursor:pointer;font:inherit;font-weight:520;padding:8px 14px;gap:7px}
+button:hover{background:#294260}button:disabled{opacity:.55;cursor:default}button:focus-visible{outline:3px solid #62c6cd}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,31px);letter-spacing:-1.1px;font-weight:670}h2{font-size:17px;font-weight:630;letter-spacing:-.4px}
+.intro{margin:26px 0 20px;align-items:flex-end}p,small,th,.muted,footer{color:#576c84}p,small,footer,th{font-size:13px}
+.pill{display:inline-flex;font-size:12px;border-radius:20px;background:#d9f3ea;color:#086452;padding:5px 12px;font-weight:620;gap:7px}
+.pill:before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}.neutral{background:#e4e9f8;color:#485792}.error{background:#fee4df;color:#963619}
+#config{margin-top:5px}#status{text-align:right}.cards,.pair{display:grid;grid-template-columns:repeat(4,1fr);gap:15px;margin-bottom:16px}
+article,.panel,.history{border:1px solid #dfe6ef;border-radius:15px;background:white;box-shadow:0 2px 3px #20375b04;min-width:0}
+article{padding:18px 20px;position:relative;overflow:hidden}article strong{display:block;font-size:30px;font-weight:630;letter-spacing:-1.1px;margin:6px 0 3px}
+article strong span{font-size:15px;letter-spacing:0;font-weight:500;color:#536981;margin-left:4px}article svg{color:#50718d}article .row{font-weight:560}
+.pair{grid-template-columns:1.75fr 1fr}.panel{padding:20px 22px}.tabs{gap:3px;background:#eff3f7;padding:3px;border-radius:9px}
+.tabs button{font-size:12px;padding:6px 11px;border:0;color:#526781}.tabs button:hover{background:#dce7f1}.tabs button[aria-pressed=true]{background:white;box-shadow:0 1px 3px #1a304026;color:#142f49}
+#chart{height:214px;position:relative;margin:10px 0 6px}canvas{width:100%;height:100%;display:block}
+#tip{position:absolute;background:#132b46;color:white;top:3px;padding:5px 9px;border-radius:6px;font-size:12px;pointer-events:none}
+#summary{border-top:1px solid #eef0f5;padding-top:12px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:#556982}
+#summary b{color:#162e4a;font-weight:650}.sub{font-size:12px;color:#536981}.band{height:12px;border-radius:6px;background:#edf2f6;display:flex;overflow:hidden;margin:17px 0 13px}.band i{display:block;height:100%}
+.line{display:flex;align-items:center;gap:9px;margin:8px 0;font-size:13px}.line i{width:9px;height:9px;border-radius:3px}.line b{margin-left:auto;font-weight:570}.line small{width:49px;text-align:right}
+#io{border-top:1px solid #e6ecf1;margin-top:16px;padding-top:8px}.history{overflow:hidden}.history>.row{padding:16px 21px}.scroll{overflow:auto;max-height:328px}
+table{width:100%;border-spacing:0;white-space:nowrap;text-align:right}td,th{padding:11px 20px;border-top:1px solid #e9eef4;font-size:13px}th{position:sticky;top:0;background:#f8fafc;font-size:12px;font-weight:550;z-index:1}
+td:first-child,th:first-child{text-align:left}td .pill{font-size:11px;padding:3px 9px}tbody tr:hover{background:#f8fafc}
+footer{padding:16px 0 24px;font-size:12px}.notice{margin:15px 0;padding:12px 17px;border-radius:9px;background:#e2ebfc;color:#244a76}
+@media(max-width:950px){.cards{grid-template-columns:repeat(2,1fr)}.pair{grid-template-columns:1fr}}
+@media(max-width:600px){main,nav{padding:0 14px}.intro,.panel>.row,.history>.row,footer.row{align-items:flex-start;flex-direction:column;gap:8px}.cards{gap:9px}article,.panel{padding:14px}article strong{font-size:24px}article strong span{font-size:12px}article .row{font-size:13px}article svg{display:none}.brand,.actions{gap:7px}.brand b{padding-left:7px}button{padding:7px 9px;font-size:12px}.actions svg{display:none}#status{text-align:left}.tabs{width:100%;justify-content:space-between}.tabs button{padding:7px 10px}#chart{height:175px}.history>.row{padding:14px}nav{height:60px}td,th{padding:10px 12px}}
+@media(max-width:440px){nav{padding:0 10px}.brand{font-size:17px}.brand b{font-size:14px}.brand svg{display:none}.actions button{padding:7px}.cards article{min-width:0}.cards article strong{overflow-wrap:anywhere}.tabs button{padding:7px 8px}.line{gap:6px;font-size:12px}}
+</style>
+<header><nav>
+<div class="brand"><svg width="32" height="32" viewBox="0 0 36 36" aria-hidden="true"><g fill="none" stroke="#61e3c2" stroke-width="4" stroke-linecap="round"><path d="M6 22a13 13 0 0 1 17-16M30 14a13 13 0 0 1-17 16"/><circle cx="18" cy="18" r="5" stroke="white"/></g></svg>InWiMe <b>Iris</b></div>
+<div class="actions"><button id="pause" disabled>Pausa</button><button id="save" disabled><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.5"><path d="M8 1v9M4 6l4 4 4-4M2 10v4h12v-4"/></svg>Esporta JSON</button></div>
+</nav></header>
+<main>
+<div id="notice" class="notice" hidden></div>
+<div class="row intro"><div><h1>Monitor inferenza</h1><p id="config">In attesa dei dati del motore</p></div><div id="status"><span id="state" class="pill neutral">Connessione</span></div></div>
+<div class="cards">
+<article><div class="row">Velocità di decodifica <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 17a9 9 0 1 1 16 0M11 13l5-6"/><circle cx="11" cy="13" r="1.5"/></svg></div><strong id="rate">—</strong><small id="tokens">Nessun token</small></article>
+<article><div class="row">Primo token <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="11" cy="12" r="8"/><path d="M8 1h6M11 7v5l4 2"/></svg></div><strong id="first">—</strong><small id="queue">Attesa in coda</small></article>
+<article><div class="row">Memoria RSS <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="14" height="14" rx="3"/><path d="M8 1v3m6-3v3M8 18v3m6-3v3M1 8h3m-3 6h3m14-6h3m-3 6h3M8 8h6v6H8z"/></svg></div><strong id="rss">—</strong><small id="peak">Picco del processo</small></article>
+<article><div class="row">Prefisso riusato <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10a8 8 0 0 1 14-4l2 3m0-6v6h-6m6 3a8 8 0 0 1-14 4l-2-3m0 6v-6h6"/></svg></div><strong id="reuse">—</strong><small id="context">Token del prompt</small></article>
+</div>
+<div class="pair">
+<section class="panel"><div class="row"><h2>Attività del processo</h2><div class="tabs actions" id="tabs"></div></div>
+<div id="chart"><canvas aria-label="Andamento nel tempo"></canvas><div id="tip" hidden></div></div><div id="summary"></div></section>
+<section class="panel"><div class="row"><h2>Tempi del motore</h2><span class="sub">Ultima conclusa</span></div>
+<div id="breakdown"></div><div id="io"></div></section>
+</div>
+<section class="history"><div class="row"><h2>Richieste recenti</h2><p id="counts"></p></div>
+<div class="scroll"><table><thead><tr><th>Esito</th><th>Prompt</th><th>Riusati</th><th>Generati</th><th>Coda</th><th>Primo token</th><th>Decode · tok/s</th><th>Durata</th><th>Pesi letti</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<footer class="row"><span id="foot">Dati locali · Solo lettura</span><span id="memory"></span></footer>
+</main>
+<script>
+'use strict';
+const capture = null;
+const el=id=>document.getElementById(id);
+const fmt=(n,d=1)=>n==null?'—':n.toLocaleString('it-IT',{maximumFractionDigits:d});
+const ms=n=>n==null?'—':n>=1e9?fmt(n/1e9,2)+' s':fmt(n/1e6,2)+' ms';
+const size=n=>n==null?'—':n>=2**30?fmt(n/2**30,2)+' GiB':n>=2**20?fmt(n/2**20,2)+' MiB':fmt(n/1024,1)+' KiB';
+const set=(id,txt)=>el(id).textContent=txt;
+const metric=(id,v,u)=>{set(id,v);if(v!=='—'){const span=document.createElement('span');span.textContent=u;el(id).append(span)}};
+const modes=[['Token','tokens_s','tok/s',1,'#007f75'],['CPU','cpu_cores','core',1,'#6556c9'],['RSS','rss_kib','MiB',1024,'#2062b7'],['Disco','storage_Bps','MiB/s',2**20,'#b55923']];
+let data, mode=0, paused=false, ticket=location.hash.slice(1), hovered=null;
+if(ticket) history.replaceState(null,'',location.pathname);
+function setStatus(label,kind=''){set('state',label);el('state').className='pill '+kind}
+modes.forEach(([label],i)=>{const b=document.createElement('button');b.textContent=label;b.onclick=()=>{mode=i;hovered=null;draw()};el('tabs').append(b)});
+function draw(){
+ if(!data)return;
+ const samples=data.samples, [label,key,unit,scale,color]=modes[mode];
+ [...el('tabs').children].forEach((b,i)=>b.setAttribute('aria-pressed',mode===i));
+ const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d'), dpr=window.devicePixelRatio||1;
+ const w=canvas.clientWidth,h=canvas.clientHeight;
+ canvas.width=w*dpr;canvas.height=h*dpr;ctx.scale(dpr,dpr);
+ const values=samples.map(s=>s[key]==null?null:s[key]/scale), valid=values.filter(x=>x!=null);
+ const end=samples.at(-1)?.t||0, start=samples[0]?.t||0, range=Math.max(1,end-start);
+ const max=Math.max(...valid,0), step=10**Math.floor(Math.log10(max||1)), cap=Math.ceil((max||1)/step)*step;
+ const x=i=>50+(samples[i].t-start)/range*(w-63), y=n=>24+(1-n/cap)*(h-55);
+ ctx.font='11px system-ui';ctx.fillStyle='#536981';ctx.fillText(unit,2,12);
+ for(let i=0;i<5;i++){
+  const n=cap*i/4, yy=y(n);ctx.fillStyle='#e7edf3';ctx.fillRect(50,yy,w-63,1);
+  ctx.fillStyle='#536981';ctx.textAlign='right';ctx.fillText(fmt(n,cap<1?3:2),43,yy+4,42);
+ }
+ const ticks=w<450?3:5;
+ for(let i=0;i<=ticks;i++){
+  ctx.textAlign=i===ticks?'right':i===0?'left':'center';ctx.fillText(fmt(start+(end-start)*i/ticks,1)+' s',50+(w-63)*i/ticks,h-6);
+ }
+ const gradient=ctx.createLinearGradient(0,20,0,h-30);gradient.addColorStop(0,color+'38');gradient.addColorStop(1,color+'02');
+ for(let i=0;i<values.length;i++){
+  if(values[i]==null)continue;const a=i;
+  ctx.beginPath();ctx.moveTo(x(i),y(values[i]));
+  while(i+1<values.length&&values[i+1]!=null){i++;ctx.lineTo(x(i),y(values[i]))}
+  ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.lineJoin='round';ctx.stroke();
+  ctx.lineTo(x(i),y(0));ctx.lineTo(x(a),y(0));ctx.closePath();ctx.fillStyle=gradient;ctx.fill();
+  ctx.beginPath();ctx.arc(x(i),y(values[i]),3.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+ }
+ el('tip').hidden=true;
+ if(hovered!=null&&samples.length){
+  const i=samples.reduce((a,s,j)=>Math.abs(x(j)-hovered)<Math.abs(x(a)-hovered)?j:a,0);
+  ctx.fillStyle='#546f92';ctx.fillRect(x(i),23,1,h-54);el('tip').hidden=false;
+  set('tip',fmt(samples[i].t)+' s  ·  '+fmt(values[i],3)+' '+unit);el('tip').style.left=Math.max(0,Math.min(w-165,x(i)+6))+'px';
+ }
+ const stats=[['Ultimo',values.at(-1)],['Media',valid.length?valid.reduce((a,b)=>a+b)/valid.length:null],['Picco',valid.length?max:null]];
+ el('summary').replaceChildren(...stats.map(([name,v])=>{let s=document.createElement('span'),b=document.createElement('b');s.append(name+'  ');b.textContent=fmt(v,3)+' '+unit;s.append(b);return s}));
+ canvas.setAttribute('aria-label',label+' · '+el('summary').textContent);
+}
+function details(r){
+ const bd=el('breakdown');bd.replaceChildren();el('io').replaceChildren();
+ if(!r||r.read_ns==null){const p=document.createElement('p');p.style.marginTop='30px';p.textContent='Tempi disponibili al termine di una generazione misurata.';bd.append(p);return}
+ const rest=Math.max(0,r.duration_ns-r.read_ns-r.compute_ns+r.overlap_ns);
+ const parts=[['Calcolo',r.compute_ns-r.overlap_ns,'#007f75'],['Lettura pesi',r.read_ns-r.overlap_ns,'#635bc9'],['Altro',rest,'#adbdcf']];
+ if(r.overlap_ns)parts.push(['Lettura e calcolo',r.overlap_ns,'#508cc5']);
+ const band=document.createElement('div');band.className='band';bd.append(band);
+ for(const [name,n,c] of parts){
+  const share=100*n/(r.duration_ns||1);let bar=document.createElement('i');bar.style.background=c;bar.style.width=share+'%';band.append(bar);
+  const row=document.createElement('div');row.className='line';const b=document.createElement('b'),s=document.createElement('small'),dot=document.createElement('i');
+  dot.style.background=c;b.textContent=ms(n);s.textContent=fmt(share)+'%';row.append(dot,name,b,s);bd.append(row);
+ }
+ for(const [name,v] of [['Pesi letti dal backend',size(r.weight_bytes)],['Espansione BF16 · inclusa',ms(r.expand_ns)],['Attesa dati · inclusa',ms(r.wait_ns)]]){
+  const row=document.createElement('div');row.className='line';const b=document.createElement('b');b.textContent=v;row.append(name,b);el('io').append(row)
+ }
+}
+function render(d){
+ data=d;el("pause").disabled=false;const c=d.config,s=d.samples.at(-1)||{},r=d.active||d.recent[0],t=d.totals;
+ el('save').disabled=false;
+ set('config','CPU · '+c.threads+' thread · Percorso '+(c.path==='additive'?'additivo':'congelato')+' · Contesto '+fmt(c.context)+' token');
+ setStatus(capture?'Sessione registrata':d.active?(d.active.tokens?'Decodifica':'Prefill'):'In attesa',capture?'neutral':'');
+ metric('rate',fmt(r?.decode_tps,2),'tok/s');metric('first',fmt(r?.first_ns==null?null:r.first_ns/1e6,2),'ms');
+ metric('rss',fmt(s.rss_kib==null?null:s.rss_kib/1024),'MiB');metric('reuse',fmt(r?.reused==null?null:100*r.reused/r.prompt),'%');
+ set('tokens',(d.active?'In corso':'Ultima conclusa')+' · '+fmt(r?.tokens)+' token');
+ set('queue','In coda '+ms(r?.queue_ns)+' · '+fmt(s.queue)+' in attesa');set('peak','Picco '+size(s.peak_kib==null?null:s.peak_kib*1024));
+ set('context',fmt(r?.reused)+' su '+fmt(r?.prompt)+' token del prompt');
+ set('counts',fmt(t.ok)+' completate · '+fmt(t.cancelled)+' annullate · '+fmt(t.failed)+' errori');
+ set('foot','Solo lettura · '+fmt(s.t)+' s dall’avvio · '+fmt(t.missed)+' rilevazioni perse');
+ set('memory','Piano sessione '+size(c.session_plan_bytes)+' · KV previsto '+size(c.kv_plan_bytes));
+ details(d.recent[0]);draw();
+ el('rows').replaceChildren(...d.recent.map(j=>{
+  const tr=document.createElement('tr');const state=document.createElement('span');state.className='pill '+(j.outcome==='ok'?'':j.outcome==='failed'?'error':'neutral');
+  state.textContent=({ok:'Completata',cancelled:'Annullata',failed:'Errore'})[j.outcome];
+  tr.insertCell().append(state);
+  for(const v of [fmt(j.prompt),fmt(j.reused),fmt(j.tokens),ms(j.queue_ns),ms(j.first_ns),fmt(j.decode_tps,2),ms(j.duration_ns),size(j.weight_bytes)])tr.insertCell().textContent=v;
+  return tr;
+ }));
+}
+async function refresh(){
+ if(paused){setTimeout(refresh,1000);return}
+ try{
+  const res=await fetch('/iris/data',{headers:{Authorization:'Bearer '+ticket},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(4500)});
+  if(res.status===401){setStatus('Apri il link privato dal terminale','error');return}
+  if(!res.ok)throw Error();
+  const d=await res.json();if(!paused)render(d);
+ }catch{if(!paused)setStatus('Disconnesso · dati fermi','error')}
+ setTimeout(refresh,1000);
+}
+el('pause').onclick=()=>{paused=!paused;set('pause',paused?'Riprendi':'Pausa');if(paused)setStatus('In pausa','neutral');else setStatus('Aggiornamento','neutral')};
+el('save').onclick=()=>{const a=document.createElement('a');a.download='inwime-iris.json';a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+el('chart').onpointermove=e=>{hovered=e.clientX-el('chart').getBoundingClientRect().left;draw()};
+el('chart').onpointerleave=()=>{hovered=null;draw()};window.onresize=draw;
+if(capture){
+ el('pause').hidden=true;el('pause').style.display='none';
+ el('notice').hidden=false;set('notice','Prova locale su Qwen2 sintetico · Pesi BF16, token di ingresso predefiniti e carico intermittente. Le misure descrivono questa prova sul server di test.');render(capture)
+}else if(ticket){refresh()}else setStatus('Apri il link privato dal terminale','error');
+</script>
+</html>

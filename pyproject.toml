@@ -34,3 +34,6 @@ packages = ["inwime", "inwime_runtime"]
 
 [tool.setuptools.dynamic]
 version = { attr = "inwime.__version__" }
+
+[tool.setuptools.package-data]
+inwime = ["iris.html"]

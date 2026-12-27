@@ -1,6 +1,6 @@
 """`inwime serve`: an OpenAI-compatible HTTP API over the Motore, on loopback by default.
 
-Every request needs a bearer API key. The first key is generated with `secrets` at the first
+Every inference request needs a bearer API key. The first key is generated with `secrets` at the first
 start, stored in `<INWIME_HOME>/server/api-key` with mode 0600, and never printed or logged;
 the server refuses to start if that file is readable or writable by anyone else. Each line of
 the file is a key of its own, and each key is a Contesto autorizzato: the domain within which
@@ -515,7 +515,7 @@ def bind(host, port):
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sys.stdout,
           keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS, queue_size=DEFAULT_QUEUE_SIZE, max_request_seconds=None,
           shutdown_grace_seconds=DEFAULT_SHUTDOWN_GRACE_SECONDS, max_context=None,
-          reserve_bytes=DEFAULT_RESERVE_BYTES, prefix_cache=True, threads=None):
+          reserve_bytes=DEFAULT_RESERVE_BYTES, prefix_cache=True, threads=None, iris=False):
     import uvicorn
 
     class Server(uvicorn.Server):
@@ -531,6 +531,8 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
             finally:
                 cancel.cancel()
 
+    if iris and not is_loopback(host):
+        raise ServeError(2, '--iris requires a loopback host')
     if not is_loopback(host) and not allow_non_loopback:
         raise ServeError(2, '%s is not a loopback address: the server listens on loopback only unless '
                          '--allow-non-loopback is given' % catalog.printable(host))
@@ -581,12 +583,21 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_non_loopback=False, out=sy
         if not is_loopback(host):
             out.write('warning: listening on a non-loopback address; anyone who can reach it and holds the '
                       'key can use the server\n')
+        app = build_app(coordinatore, keys, keepalive_seconds, max_request_seconds)
+        if iris:
+            from .iris import Iris
+            monitor = coordinatore.iris = Iris()
+            app.router.routes.extend(monitor.routes())
+            monitor.start(coordinatore)
+            out.write('Iris (private, read only): http://%s:%d/iris#%s\n' % (shown, address[1], monitor.viewer))
         out.write('listening on http://%s:%d\n' % (shown, address[1]))
         out.flush()
-        config = uvicorn.Config(build_app(coordinatore, keys, keepalive_seconds, max_request_seconds),
+        config = uvicorn.Config(app,
                                 log_level='warning', access_log=False,
                                 lifespan='off')
         Server(config).run(sockets=[sock])
     finally:
+        if coordinatore.iris is not None:
+            coordinatore.iris.close()
         coordinatore.close()
     return 0
